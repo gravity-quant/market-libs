@@ -38,7 +38,8 @@ from __future__ import annotations
 
 import collections.abc
 import types
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
+from functools import cache
 from typing import Any, ClassVar, Self, Union, cast, get_args, get_origin
 
 from matriz_client import _decode
@@ -56,6 +57,10 @@ from matriz_client.types import (
 __all__ = [
     "AccountId",
     "AccountReport",
+    "AvailableToOperate",
+    "AvailableToOperateCash",
+    "CurrencyBalance",
+    "CurrencyBalanceDetail",
     "DetailedAccountReport",
     "DetailedPosition",
     "ExecutionReportFrame",
@@ -330,7 +335,7 @@ def _mapping_value(
                 sink=sink,
             )
         else:
-            decoded[key] = _decode.walk_field(
+            walked = _decode.walk_field(
                 item,
                 element,
                 path=item_path,
@@ -338,21 +343,129 @@ def _mapping_value(
                 policy=_decode.POLICY,
                 sink=sink,
             )
+            # Quick 261228-lg1: a model element built by the walker skipped the
+            # mapping pass, so a ``dict[str, Mid]`` whose ``Mid`` carries maps
+            # (at any depth) gets the same recursive fixup here.
+            decoded[key] = _fixup_nested(walked, element, item, path=item_path, sink=sink)
     return decoded
 
 
+@cache
+def _carries_mapping(cls: Any) -> bool:
+    """Whether ``cls`` declares a mapping field at ANY depth of its model graph.
+
+    Driven by the static type hints only (never the payload), so the recursion
+    is bounded by the model graph (T-lg1-02). A nested model field, a
+    ``list[Model]`` element and a mapping's model element all count.
+    """
+    for hint in _decode.hints_for(cls).values():
+        if _is_mapping(hint):
+            return True
+        target = _model_target(hint)
+        if target is not None and _carries_mapping(target):
+            return True
+    return False
+
+
+def _model_target(hint: Any) -> Any:
+    """The ``_SafeModel`` class behind ``Model`` / ``Model | None`` / ``list[Model]``.
+
+    ``None`` for anything else. Mapping elements are NOT resolved here: the
+    mapping axis reaches them through :func:`_mapping_value`.
+    """
+    stripped = _strip_optional(hint)
+    if _is_model(stripped):
+        return stripped
+    if get_origin(stripped) is list:
+        args = get_args(stripped)
+        inner = _strip_optional(args[0]) if args else None
+        if _is_model(inner):
+            return inner
+    return None
+
+
+def _fixup_nested(value: Any, hint: Any, raw: Any, *, path: str, sink: _decode.DecodeScope) -> Any:
+    """Run the mapping pass over a walker-built nested model (or list of them).
+
+    Quick 261228-lg1 (matriz-client 0.5.0). ``walk_field`` builds a nested model
+    with ``hint(**walk_model(...))``, never through ``from_api``, so its mapping
+    fields reach this module as the RAW wire value (or ``None`` when absent).
+    This function rebuilds such an instance with :func:`dataclasses.replace` —
+    the models are frozen dataclasses and ``replace`` calls ``__init__`` — with
+    its mapping fields run through :func:`_mapping_value` and its own nested
+    carriers handled recursively.
+
+    ``raw`` is the wire sub-payload the walker consumed for ``value``. When it is
+    not a dict (absent, ``None`` or garbage) the subtree is fixed up through
+    ``SILENT_SINK``: the walker already reported a non-dict non-null value as a
+    terminal ``non_dict`` (lock 8) and reported nothing for a null (NOBJ-02),
+    and this pass must not add records on top of either.
+    """
+    target = _model_target(hint)
+    if target is None or not _carries_mapping(target) or value is None:
+        return value
+    if isinstance(value, list):
+        raws = raw if isinstance(raw, list) and len(raw) == len(value) else [None] * len(value)
+        return [
+            _fixup_model(item, sub, path=f"{path}[]", sink=sink)
+            for item, sub in zip(value, raws, strict=True)
+        ]
+    if isinstance(value, target):
+        return _fixup_model(value, raw, path=path, sink=sink)
+    return value
+
+
+def _fixup_model(instance: Any, raw: Any, *, path: str, sink: _decode.DecodeScope) -> Any:
+    """Apply the mapping pass to one walker-built nested instance (see :func:`_fixup_nested`)."""
+    # ``cast(Any, ...)``: the module's mypy-strict discipline for ``lru_cache``
+    # wrappers, whose ``Hashable`` parameter rejects ``type[Any]``.
+    cls = cast(Any, type(instance))
+    if not _carries_mapping(cls):
+        return instance
+    kwargs = {f.name: getattr(instance, f.name) for f in fields(cls)}
+    _apply_mapping_policy(
+        cls,
+        kwargs,
+        sink=sink if isinstance(raw, dict) else _decode.SILENT_SINK,
+        raw=raw,
+        path=path,
+    )
+    return replace(instance, **kwargs)
+
+
 def _apply_mapping_policy(
-    cls: type[Any], kwargs: dict[str, Any], *, sink: _decode.DecodeScope
+    cls: type[Any],
+    kwargs: dict[str, Any],
+    *,
+    sink: _decode.DecodeScope,
+    raw: Any = None,
+    path: str = "",
 ) -> None:
     """Apply :func:`_mapping_value` to every mapping-declared field of ``cls``.
 
     Runs after :func:`matriz_client._decode.walk_model` and mutates its kwargs
-    in place. It reaches TOP-LEVEL fields only: ``walk_field`` recurses into a
-    nested model through ``walk_model`` directly, so a mapping field on a model
-    reached as another model's field type would be missed. No shipped matriz
-    model that declares a mapping field is ever another model's field type —
-    ``test_no_mapping_carrying_model_is_ever_a_nested_field_type`` pins that
-    precondition, and fails loudly if a future plan nests one.
+    in place.
+
+    **Depth-agnostic since quick 261228-lg1 (matriz-client 0.5.0).** Until then
+    this pass reached TOP-LEVEL fields only, because ``walk_field`` recurses into
+    a nested model through ``walk_model`` directly and skips it; the precondition
+    "no mapping-carrying model is ever another model's field type" was pinned by
+    ``test_no_mapping_carrying_model_is_ever_a_nested_field_type``. Neither
+    statement holds any more: the live bbsa account report carries open-keyed
+    currency maps at depth 3 and 4
+    (``DetailedAccountReport.availableToOperate.cash.detailedCash`` and
+    ``.currencyBalance.detailedCurrencyBalance``). The pass therefore also
+    descends into every field whose value is a nested model (or ``list`` of
+    them) carrying a mapping at any depth, via :func:`_fixup_nested`, and the
+    guard test was replaced by its inverse capability. The axis was extended
+    HERE rather than in the walker because ``_decode.py`` is byte-identical
+    across five paquetes and CI hashes it (``tools/check_decode_intactness.py``).
+
+    ``raw`` is the (normalized) wire payload ``walk_model`` consumed for
+    ``kwargs``; nested sub-payloads are read from it so a null nested object can
+    be fixed up silently. ``path`` roots the records of a nested decode at the
+    outer path (``.field.sub``), with the nested class as ``model`` — the same
+    attribution ``walk_model`` already uses for that nested model.
 
     Phase 37: the declared ELEMENT hint is derived here (:func:`_element_hint`)
     and handed to :func:`_mapping_value`, which owns the decoding of the values.
@@ -387,6 +500,7 @@ def _apply_mapping_policy(
     target = cast(Any, cls)
     hints = _decode.hints_for(target)
     model = cls.__name__
+    raw_fields: dict[str, Any] = raw if isinstance(raw, dict) else {}
     for f in fields(target):
         hint = hints[f.name]
         if _is_mapping(hint):
@@ -395,10 +509,101 @@ def _apply_mapping_policy(
             kwargs[f.name] = _mapping_value(
                 kwargs[f.name],
                 _element_hint(hint),
-                path=f".{f.name}",
+                path=f"{path}.{f.name}",
                 model=model,
                 sink=sink,
             )
+        else:
+            kwargs[f.name] = _fixup_nested(
+                kwargs[f.name],
+                hint,
+                raw_fields.get(f.name),
+                path=f"{path}.{f.name}",
+                sink=sink,
+            )
+
+
+@cache
+def _needs_wire_normalization(cls: Any) -> bool:
+    """Whether ``cls`` or any model reachable from its hints declares a wire unwrap."""
+    if cls._wire_id_wrapped:
+        return True
+    for hint in _decode.hints_for(cls).values():
+        target = _model_target(hint)
+        if target is None and _is_mapping(hint):
+            target = _model_target(_element_hint(hint))
+        if target is not None and _needs_wire_normalization(target):
+            return True
+    return False
+
+
+def _normalize_hinted(hint: Any, value: Any) -> Any:
+    """Normalize ``value`` against ``hint`` (model, ``list[Model]`` or mapping of models)."""
+    stripped = _strip_optional(hint)
+    if _is_model(stripped):
+        return _normalize_wire(stripped, value)
+    if get_origin(stripped) is list and isinstance(value, list):
+        target = _model_target(stripped)
+        if target is None:
+            return value
+        items = [_normalize_wire(target, item) for item in value]
+        changed = any(new is not old for new, old in zip(items, value, strict=True))
+        return items if changed else value
+    if _is_mapping(stripped) and isinstance(value, dict):
+        element = _element_hint(stripped)
+        entries = {key: _normalize_hinted(element, item) for key, item in value.items()}
+        changed = any(entries[key] is not item for key, item in value.items())
+        return entries if changed else value
+    return value
+
+
+def _normalize_wire(cls: Any, payload: Any) -> Any:
+    """Pre-walk wire normalization: unwrap ``{"id": ...}`` on declared fields.
+
+    Quick 261228-lg1 (matriz-client 0.5.0, option b). ``Order.accountId`` is
+    declared ``str | None``, but the Primary API sends it as an object
+    ``{"id": "5208"}`` — observed live against bbsa with 0.4.0, and shown in
+    EVERY order-bearing sample of ``documentation/Primary-API.md``: the WS
+    execution reports at lines 711 and 1304 and the REST order samples at 887,
+    940, 961, 1015, 1069, 1123, 1149 and 1203. No sample shows a plain string.
+    The walker reported a ``type`` divergence and, under
+    ``scalar_passthrough``, still handed the dict through under a ``str``
+    annotation, which broke callers that trusted the type.
+
+    A field listed in ``cls._wire_id_wrapped`` whose value is a dict with
+    EXACTLY the key set ``{"id"}`` is replaced by that ``"id"`` value before
+    :func:`_decode.walk_model` runs. The plain-string form passes through
+    untouched. The wrapper must be exactly ``{"id"}``: any other object shape is
+    unknown, and must still reach the walker so it is reported as a ``type``
+    divergence (fatal under ``strict_decode``) rather than hidden (T-lg1-01). A
+    non-``str`` id (``{"id": 5208}``) is unwrapped and then reported by the
+    walker's ordinary ``str`` check.
+
+    The function recurses through nested-model, ``list[Model]`` and
+    mapping-of-model hints, because the walker builds nested models (e.g.
+    ``ExecutionReportFrame.orderReport``) without calling ``from_api``. It is
+    copy-on-write: a dict is shallow-copied only when something inside it
+    changed, and the caller's payload is never mutated. A non-dict payload is
+    returned untouched, so lock 8's terminal ``non_dict`` reporting is unchanged.
+    """
+    if not isinstance(payload, dict) or not _needs_wire_normalization(cls):
+        return payload
+    hints = _decode.hints_for(cls)
+    wrapped: frozenset[str] = cls._wire_id_wrapped
+    out: dict[str, Any] | None = None
+    for f in fields(cls):
+        if f.name not in payload:
+            continue
+        value = payload[f.name]
+        if f.name in wrapped and isinstance(value, dict) and set(value) == {"id"}:
+            new = value["id"]
+        else:
+            new = _normalize_hinted(hints[f.name], value)
+        if new is not value:
+            if out is None:
+                out = dict(payload)
+            out[f.name] = new
+    return out if out is not None else payload
 
 
 def _convert(tp: Any, value: Any) -> Any:
@@ -455,6 +660,14 @@ class _SafeModel:
     # Declared so pyright accepts ``cls`` as a dataclass; populated by ``@dataclass``.
     __dataclass_fields__: ClassVar[dict[str, Any]]
 
+    #: Fields whose wire value may arrive wrapped as ``{"id": ...}`` and is
+    #: unwrapped before the walk (quick 261228-lg1; see :func:`_normalize_wire`).
+    #: Deliberately UNANNOTATED: a ``ClassVar`` annotation would surface in
+    #: :func:`typing.get_type_hints`, which several gates and tests compare
+    #: against the dataclass field set. Unannotated, it is neither a field nor
+    #: a hint.
+    _wire_id_wrapped = frozenset[str]()
+
     @classmethod
     def from_api(cls, data: Any) -> Self:
         """Build an instance from an API payload, with matriz's safe defaults.
@@ -479,6 +692,9 @@ class _SafeModel:
         now true by construction rather than by coincidence.
         """
         sink = _decode.current_sink()
+        # Quick 261228-lg1: wire normalization (``{"id": ...}`` unwrap) runs
+        # BEFORE the walk, copy-on-write, recursing into nested models.
+        data = _normalize_wire(cls, data)
         kwargs = _decode.walk_model(cls, data, policy=_decode.POLICY, sink=sink)
         if _decode.POLICY.non_dict_model == "empty_classmethod" and not isinstance(data, dict):
             # Matrix row 5, now actually READ: matriz's non-dict fallback is the
@@ -491,7 +707,10 @@ class _SafeModel:
         # — otherwise a 204 body would emit one extra record per mapping field
         # on top of the terminal ``non_dict`` one.
         _apply_mapping_policy(
-            cls, kwargs, sink=sink if isinstance(data, dict) else _decode.SILENT_SINK
+            cls,
+            kwargs,
+            sink=sink if isinstance(data, dict) else _decode.SILENT_SINK,
+            raw=data,
         )
         return cls(**kwargs)
 
@@ -647,7 +866,14 @@ class Order(_SafeModel):
     """Single order status record (§6.8).
 
     ``orderId`` is ``None`` until the exchange accepts the order (§13).
+
+    ``accountId`` stays declared ``str | None`` (0.5.0, option b): the wire
+    object ``{"id": "5208"}`` is unwrapped to ``"5208"`` before the walk by
+    :func:`_normalize_wire`; a plain string is still accepted. Inherited by
+    :class:`OrderReport`, so the WS execution reports get the same unwrap.
     """
+
+    _wire_id_wrapped = frozenset({"accountId"})  # unannotated on purpose (see _SafeModel)
 
     orderId: str | None = None
     clOrdId: str | None = None
@@ -668,6 +894,15 @@ class Order(_SafeModel):
     leavesQty: float | None = None
     status: OrderStatus | None = None
     text: str | None = None
+    # 0.5.0 (quick 261228-lg1): fields observed live against bbsa with 0.4.0,
+    # appended at the END so the existing positional order is preserved.
+    displayQty: int | None = None
+    # TEXT on the wire (e.g. ``"true"``), not a JSON boolean — declared ``str``
+    # so the observed shape decodes silently. Do not coerce to ``bool``.
+    iceberg: str | None = None
+    numericOrderId: str | None = None
+    originatingUsername: str | None = None
+    secondaryTradeID: str | None = None
 
 
 @dataclass(frozen=True)
@@ -904,53 +1139,105 @@ class DetailedPosition(_SafeModel):
 
 
 @dataclass(frozen=True)
+class AvailableToOperateCash(_SafeModel):
+    """``availableToOperate.cash`` of a :class:`DetailedAccountReport` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1) from the live bbsa account report observed
+    with 0.4.0, corroborated by ``documentation/Primary-API.md:1861-1873``.
+    ``detailedCash`` is keyed by currency; the keys are DYNAMIC (observed:
+    ``"ARS"``, ``"U$S"``, ``"USD C"``, ``"USD D"``, ``"USD DB"``, ``"USD G"``,
+    ``"USD MtR"``, ``"USD R"``, ``"USD UY"``; the vendor sample also shows
+    ``"ARS BCRA"`` and ``"EUR"``), so it is a ``dict[str, float]``, never fixed
+    fields. ``int`` amounts are widened to ``float`` silently by the walker.
+    """
+
+    totalCash: float | None = None
+    detailedCash: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AvailableToOperate(_SafeModel):
+    """``availableToOperate`` of a :class:`DetailedAccountReport` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1); see :class:`AvailableToOperateCash` for
+    provenance. ``cash`` is a non-optional Null Object (an absent or null
+    ``cash`` answers the empty, falsy model) because the Phase 38 surface gate
+    forbids ``Model | None`` fields. The vendor sample's ``credit`` (``null``
+    there, absent from the live shape, type unknown) is NOT modelled: if it
+    arrives it is reported as a non-fatal ``extra`` divergence.
+    """
+
+    cash: AvailableToOperateCash = field(default_factory=AvailableToOperateCash.empty)
+    movements: float | None = None
+    total: float | None = None
+    pendingMovements: float | None = None
+
+
+@dataclass(frozen=True)
+class CurrencyBalanceDetail(_SafeModel):
+    """One currency entry of ``currencyBalance.detailedCurrencyBalance`` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1), from the live bbsa shape and
+    ``documentation/Primary-API.md:1828-1859``.
+    """
+
+    consumed: float | None = None
+    available: float | None = None
+
+
+@dataclass(frozen=True)
+class CurrencyBalance(_SafeModel):
+    """``currencyBalance`` of a :class:`DetailedAccountReport` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1). ``detailedCurrencyBalance`` is keyed by
+    currency with DYNAMIC keys (see :class:`AvailableToOperateCash`), so it is a
+    ``dict[str, CurrencyBalanceDetail]``; each value decodes to a model
+    instance, never a raw dict, through the depth-agnostic mapping pass.
+    """
+
+    detailedCurrencyBalance: dict[str, CurrencyBalanceDetail] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class DetailedAccountReport(_SafeModel):
     """One ``detailedAccountReports[key]`` entry of :class:`AccountReport` (§9.3).
 
-    **Provenance: vendor-documented, UNMEASURED (D-04a's third class).** The
-    field set is transcribed from ``documentation/Primary-API.md:1888`` inside
-    the ``GET /rest/risk/accountReport/REM7374`` sample at ``:1817-1895``. This
-    is **not** a capture: *no live observation of this payload exists anywhere in
-    this repo*, and none can be produced while ``LIVE-MATZ-33`` stands —
-    ``main_matriz.py`` asserts the remarkets hostname (D-MATZ-33) and that assert
-    is not bypassed. Nobody has seen this shape on the wire. Real verification is
-    deferred to Phase 39 / ``LIVE-NOBJ-01``.
+    **Provenance (0.5.0, quick 261228-lg1).** The roster now has three fields:
+    ``settlementDate`` (``documentation/Primary-API.md:1888``) and the two
+    subtrees ``availableToOperate`` and ``currencyBalance``. Those two were
+    DEFERRED in Phase 37 (D-07) as unobserved; they are no longer deferred. Their
+    shape is the LIVE bbsa account report observed with matriz-client 0.4.0,
+    where each surfaced as a ``decode divergence``, corroborated by the vendor
+    sample at ``Primary-API.md:1828-1887``. Both carry open-keyed currency maps,
+    modelled as ``dict[str, ...]`` rather than fixed fields, and decoded by the
+    depth-agnostic mapping pass (``_apply_mapping_policy``) at depth 3 and 4.
 
-    **The deferred subtrees, named so they stay discoverable.** The sample's
-    entry also carries ``currencyBalance`` (``:1828-1859``, an open-keyed
-    ``detailedCurrencyBalance`` map of ``{consumed, available}`` pairs) and
-    ``availableToOperate`` (``:1860-1887``, a ``cash`` object with its own
-    open-keyed ``detailedCash`` map plus four siblings). D-07 defers **both**
-    rather than modelling open-keyed trees nobody has measured. Destination:
-    Phase 39 / ``LIVE-NOBJ-01``.
+    Both object-valued fields are non-optional Null Objects
+    (``field(default_factory=X.empty)``): an absent or null subtree answers the
+    empty, falsy model, never ``None``, because the Phase 38 surface gate
+    (``tools/check_surface_types.py``) forbids ``Model | None``. Only scalar
+    fields default to ``None``.
 
-    **The cost of the closed roster, disclosed (T-37-12).**
-    ``detailedAccountReports`` used to be a ``dict[str, Any]`` passthrough where
-    every key the vendor sent was readable. It is a closed dataclass now, so the
-    two deferred objects — and any key the vendor adds later — are DISCARDED:
-    their values never reach the caller. Detection is not silent, on both
-    mechanisms: the decoder emits a non-fatal ``extra`` divergence per key
-    (reported, never raised, not even under ``strict_decode``), and probe 20 of
-    ``main_matriz.py`` diffs the wire against this roster through
-    ``verification/safemodel_diff.py``, filing a ``SHAPE`` finding in the
-    append-only ``.planning/verification/matriz-client-findings.md`` — where
-    Phase 37 also filed this roster as declared-but-unobserved. The differ half
-    only became reachable when the Phase 37 code review gave that helper a
-    mapping branch (WR-06); before it, this class sat behind a shape the differ
-    could not descend.
+    **What is still not modelled.** ``availableToOperate.credit`` (``null`` in
+    the vendor sample, absent from the live shape, type unknown) and the outer
+    ``errorDetail`` are left out on purpose. If they arrive they are reported as
+    non-fatal ``extra`` divergences (reported, never raised, not even under
+    ``strict_decode``) and probe 20 of ``main_matriz.py`` diffs the wire against
+    this roster through ``verification/safemodel_diff.py``. The roster stays
+    closed: a key the vendor adds later is discarded from the model and
+    reported the same way (T-37-12).
 
     This entry sits under **ONE** level of vendor-open keys, unlike
     :class:`InstrumentPositionReport` which sits under two. The asymmetry is
-    measured (37-RESEARCH F-7/F-8), not an oversight: forcing the two containers
-    to share a depth would fabricate a level of keys one of the samples does not
-    show.
+    measured (37-RESEARCH F-7/F-8), not an oversight.
 
-    No field is a mapping, for the same F-11 reason as
-    :class:`InstrumentPositionReport`. ``settlementDate`` is an epoch-millis
-    ``int`` on the wire and is declared ``int | None`` accordingly.
+    ``settlementDate`` is an epoch-millis ``int`` on the wire and is declared
+    ``int | None`` accordingly.
     """
 
     settlementDate: int | None = None
+    availableToOperate: AvailableToOperate = field(default_factory=AvailableToOperate.empty)
+    currencyBalance: CurrencyBalance = field(default_factory=CurrencyBalance.empty)
 
 
 @dataclass(frozen=True)
@@ -982,6 +1269,15 @@ class AccountReport(_SafeModel):
     currentCash: float | None = None
     dailyDiff: float | None = None
     uncoveredMargin: float | None = None
+    # 0.5.0 (quick 261228-lg1): fields observed live against bbsa with 0.4.0
+    # (also at ``Primary-API.md:1891-1893``), appended at the END.
+    hasError: bool | None = None
+    # RAW value, deliberately NOT converted. The Primary API documentation never
+    # states its unit; the 13-digit samples (``1669996836647`` at
+    # ``Primary-API.md:1893``) are consistent with epoch MILLISECONDS
+    # (2022-12-02), but that is an inference, not a documented contract.
+    lastCalculation: int | None = None
+    uncoveredMarginA3: float | None = None
 
 
 # ----------------------------------------------------------------------

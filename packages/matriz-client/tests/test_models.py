@@ -373,22 +373,31 @@ def test_DetailedAccountReport_is_on_the_exported_surface() -> None:
     assert matriz_client.DetailedAccountReport is models.DetailedAccountReport
 
 
-def test_DetailedAccountReport_declares_only_the_vendor_documented_scalar() -> None:
-    """D-07's MINIMAL disposition for the one-level container.
+def test_DetailedAccountReport_declares_the_observed_roster() -> None:
+    """The roster after 0.5.0 (quick 261228-lg1).
 
-    The roster is the single scalar of ``Primary-API.md:1888``. The two nested
-    open-keyed objects the same sample shows (``currencyBalance`` at
-    ``:1828-1859`` and ``availableToOperate`` at ``:1860-1887``) are DEFERRED —
-    modelling them would present an unobserved tree as observed (SC-1).
+    Was ``test_DetailedAccountReport_declares_only_the_vendor_documented_scalar``,
+    which pinned D-07's MINIMAL disposition: the single scalar of
+    ``Primary-API.md:1888``, with ``currencyBalance`` (``:1828-1859``) and
+    ``availableToOperate`` (``:1860-1887``) DEFERRED as unobserved (SC-1). The
+    live bbsa account report observed with 0.4.0 carries both subtrees, so they
+    are modelled now, as non-optional Null Objects.
     """
     names = [f.name for f in dataclasses.fields(models.DetailedAccountReport)]
-    assert names == ["settlementDate"]
+    assert names == ["settlementDate", "availableToOperate", "currencyBalance"]
     hints = get_type_hints(models.DetailedAccountReport)
     assert hints["settlementDate"] == (int | None)
-    # F-11, same constraint as InstrumentPositionReport: mapping-free. Also
-    # subsumed by the now depth-agnostic general guard (WR-08), and kept for the
-    # same reason.
-    assert [n for n, t in hints.items() if get_origin(t) is dict] == []
+    assert hints["availableToOperate"] is models.AvailableToOperate
+    assert hints["currencyBalance"] is models.CurrencyBalance
+    # The old "no dict field" assertion (F-11: mapping-free) is dropped on
+    # purpose: the mapping pass became depth-agnostic in Task 1 of quick
+    # 261228-lg1, so nested maps are decoded, and the currency maps live one and
+    # two levels below this class.
+    assert get_type_hints(models.AvailableToOperateCash)["detailedCash"] == dict[str, float]
+    assert (
+        get_type_hints(models.CurrencyBalance)["detailedCurrencyBalance"]
+        == dict[str, models.CurrencyBalanceDetail]
+    )
 
 
 def test_DetailedAccountReport_empty_is_falsy_and_chain_safe() -> None:

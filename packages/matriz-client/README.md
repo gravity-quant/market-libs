@@ -109,7 +109,7 @@ WebSocket:
 from matriz_client import Side, OrderType, TimeInForce, Order, MarketDataSnapshot
 ```
 
-Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `DetailedPosition`, `AccountReport`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
+Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `DetailedPosition`, `AccountReport`, `DetailedAccountReport`, `AvailableToOperate`, `AvailableToOperateCash`, `CurrencyBalance`, `CurrencyBalanceDetail`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
 
 ## Excepciones
 
@@ -137,6 +137,78 @@ uv run mypy packages/matriz-client/src
 ```
 
 ## Changelog
+
+### v0.5.0
+
+**Sin cambios incompatibles en tipos declarados.** Ningún campo existente cambia de
+nombre ni de tipo. Esta versión corrige las divergencias entre los modelos y lo que
+devuelve la API real, detectadas con 0.4.0 contra `https://api.bbsa.matrizoms.com.ar`
+(cada una aparecía en el logger `matriz_client` como `decode divergence`). Se sube la
+minor porque es una versión de features: agrega campos y modelos públicos (en la línea
+0.x cada release sube la minor: 0.3.0 tuvo rupturas y 0.4.0 fue sólo un fix).
+
+**`Order.accountId` sigue siendo `str | None` (opción b)**
+
+La API envía `"accountId": {"id": "5208"}`, no un string. Hasta 0.4.0 el decoder
+reportaba la divergencia y dejaba pasar el `dict` en un campo tipado `str`, lo que
+rompía a quien confiaba en el tipo (por ejemplo un `INSERT` con "expected str, got
+dict"). Ahora el decoder desenvuelve `{"id": "..."}` y guarda el string, en **todos**
+los endpoints que devuelven `Order`/`OrderReport`: estado de orden
+(`get_order_status`), por `execId` (`get_order_by_exec_id`), historial
+(`get_order_history`), activas (`get_active_orders`), operadas (`get_filled_orders`),
+todas (`get_all_orders`) y los execution reports del WebSocket
+(`ExecutionReportFrame.orderReport`). Aplica igual al cliente sync y a
+`matriz_client.aio`, que comparten el mismo decode. La forma string plana se sigue
+aceptando. Sólo se desenvuelve un objeto cuyas claves son exactamente `{"id"}`:
+cualquier otra forma se sigue reportando como divergencia `type`.
+
+Nota de comportamiento: quien, con 0.4.0 o anterior, leía el `dict` que se filtraba en
+runtime (`order.accountId["id"]`) ahora recibe el `str` que el tipo siempre prometió.
+Se descartó la opción (a) (modelo anidado `AccountId` en `Order.accountId`) porque
+cambiaba el tipo declarado y rompía a todo consumidor que lee `order.accountId` como
+`str`; la documentación del proveedor muestra la forma objeto en todas las muestras de
+órdenes, así que (b) no rompe ningún otro endpoint.
+
+**Campos nuevos (todos opcionales, default `None`, agregados al final)**
+
+- `Order` (y por herencia `OrderReport`): `displayQty: int | None`,
+  `iceberg: str | None`, `numericOrderId: str | None`,
+  `originatingUsername: str | None`, `secondaryTradeID: str | None`. `iceberg` llega
+  como **texto** (por ejemplo `"true"`), no como booleano, y se conserva así.
+- `AccountReport`: `hasError: bool | None`, `lastCalculation: int | None`,
+  `uncoveredMarginA3: float | None`. `lastCalculation` es el entero **crudo**: la
+  documentación de Primary API no indica la unidad; las muestras (13 dígitos, por
+  ejemplo `1669996836647`) son consistentes con epoch en **milisegundos**, pero no está
+  confirmado, así que **no se convierte**.
+- `DetailedAccountReport` (cada valor de `detailedAccountReports`):
+  `availableToOperate: AvailableToOperate` y `currencyBalance: CurrencyBalance`.
+
+**Modelos públicos nuevos**: `AvailableToOperate` (`cash`, `movements`, `total`,
+`pendingMovements`), `AvailableToOperateCash` (`totalCash`,
+`detailedCash: dict[str, float]`), `CurrencyBalance`
+(`detailedCurrencyBalance: dict[str, CurrencyBalanceDetail]`) y
+`CurrencyBalanceDetail` (`consumed`, `available`). Las claves de moneda son dinámicas
+(observadas: `"ARS"`, `"U$S"`, `"USD C"`, `"USD D"`, `"USD DB"`, `"USD G"`,
+`"USD MtR"`, `"USD R"`, `"USD UY"`) y se modelan como `dict[str, ...]`, no como campos
+fijos. Los campos que son objetos (`availableToOperate`, `currencyBalance`, `cash`)
+no son `None` cuando faltan: siguiendo la convención Null Object del repo, valen el
+modelo vacío (falsy, `if report.currencyBalance:` sigue funcionando) y el acceso
+encadenado nunca lanza. `availableToOperate.credit` y `errorDetail` no se modelan
+(tipo desconocido); si llegan se reportan como `extra` no fatal.
+
+**Fix del decoder: mapas dentro de modelos anidados**
+
+Un campo `dict[...]` dentro de un modelo anidado ahora se decodifica igual que uno de
+primer nivel: los valores salen tipados (enteros ensanchados a `float`, modelos en vez
+de `dict` crudos) y un mapa ausente vale `{}` en lugar de `None`.
+
+**Resultado**: con las formas observadas contra bbsa con 0.4.0, `get_account_report` y
+`get_order_status` (sync y `aio`) ya no emiten ningún `decode divergence`.
+
+### v0.4.0
+
+- Fix: en el `Client` sync, el re-auth ante un 401 ahora invalida el `TokenStore` y
+  obtiene un token nuevo (espejo del cliente `aio`, PR #18).
 
 ### v0.3.0
 

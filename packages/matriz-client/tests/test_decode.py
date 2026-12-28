@@ -772,30 +772,30 @@ def test_shipped_mapping_fields_still_default_to_empty_dict() -> None:
     assert report.detailedAccountReports == {}
 
 
-def test_no_mapping_carrying_model_is_ever_a_nested_field_type() -> None:
-    """Precondition that makes the call-site mapping pass complete.
+def test_every_nested_mapping_carrying_model_decodes_its_maps() -> None:
+    """Every mapping-carrying model reachable as a nested field type decodes its maps.
 
-    ``walk_field`` recurses into a nested model through ``walk_model``
-    directly, so ``models.py``'s post-walk mapping pass is bypassed for a model
-    reached as another model's field. That is harmless only while no
-    mapping-carrying model is ever declared as a field type. If a future plan
-    nests one, this test fails and the pass needs to move into the walker.
+    **Supersedes ``test_no_mapping_carrying_model_is_ever_a_nested_field_type``
+    (quick 261228-lg1, matriz-client 0.5.0).** That guard pinned a PRECONDITION:
+    ``walk_field`` recurses into a nested model through ``walk_model`` directly,
+    so ``models.py``'s post-walk mapping pass was bypassed for a model reached
+    as another model's field, and the guard failed the day a plan nested one.
+    The live bbsa account report observed with 0.4.0 is that day:
+    ``DetailedAccountReport.availableToOperate.cash.detailedCash`` and
+    ``.currencyBalance.detailedCurrencyBalance`` are open-keyed currency maps
+    at depth 3 and 4. "Move the pass into the walker" is not available because
+    ``_decode.py`` is byte-identical across five paquetes and CI hashes it, so
+    the mapping axis in ``models.py`` was made depth-agnostic instead
+    (``_apply_mapping_policy`` descends into nested carriers, rebuilding them
+    with ``dataclasses.replace``). The old precondition is therefore no longer
+    needed, and its inverse is what this test asserts.
 
-    **The walk is DEPTH-AGNOSTIC as of the Phase 37 code review (WR-08).** It
-    used to walk exactly one level of ``__args__``, which the phase itself had
-    measured as a blind spot (F-11) and answered by hand: for
-    ``report: dict[str, dict[str, InstrumentPositionReport]]`` the ``__args__``
-    are ``(str, dict[str, InstrumentPositionReport])``, so the leaf model never
-    entered the guarded set, and the job was handed to two per-class assertions
-    in ``test_models.py`` that enumerate today's depth-2 models BY NAME.
-
-    That is a checklist, not a guard. Plan 39 (``LIVE-NOBJ-01``) is scheduled to
-    add the deferred ``detailedPositions`` / ``currencyBalance`` /
-    ``availableToOperate`` subtrees, which are themselves open-keyed maps —
-    exactly the shape that would carry a mapping field at depth 2 — and nothing
-    would have failed. ``_model_types_in`` below recurses instead of naming
-    classes, closing F-11 option (b) at test cost only, with no production
-    change, and subsuming both hand-written assertions.
+    History kept from the superseded guard: its walk became DEPTH-AGNOSTIC in
+    the Phase 37 code review (WR-08) after F-11 measured that a one-level walk
+    of ``__args__`` missed ``dict[str, dict[str, InstrumentPositionReport]]``'s
+    leaf. ``_model_types_in`` below is that same depth-agnostic walk, kept
+    verbatim, so the capability is asserted for every nested carrier at any
+    depth without naming classes.
     """
 
     def _model_types_in(hint: Any) -> Iterator[type]:
@@ -821,40 +821,214 @@ def test_no_mapping_carrying_model_is_ever_a_nested_field_type() -> None:
         for obj in vars(models).values()
         if isinstance(obj, type) and dataclasses.is_dataclass(obj) and issubclass(obj, _SafeModel)
     ]
-    # Fase 32 WR-10: la supresión es `# type: ignore[arg-type]`, no `cast(Any,
-    # cls)`. El error que se silencia es angosto — mypy objeta que la firma de
-    # `__hash__` de `type[_SafeModel]` (`def __hash__(self: object) -> int`) no
-    # coincide con la de `Hashable` (`def __hash__() -> int`), sobre el wrapper
-    # `lru_cache` de `_decode.hints_for`. `cast(Any, cls)` desactivaba TODO el
-    # chequeo de ese argumento, así que un cambio futuro que pasara un no-tipo
-    # (una instancia, un string) type-checkeaba en silencio. El ignore está
-    # acotado por código de error, deja el resto del argumento chequeado, y bajo
-    # `strict = true` (que implica `warn_unused_ignores`) se vuelve un ERROR el
-    # día que la variancia se arregle — un cast se pudriría callado.
-    #
-    # Los archivos hermanos de la misma Wave-0 (ambito, higyrus) no llevan
-    # supresión porque ahí `cls` es un `type` pelado, compatible con `Hashable`.
+    # Fase 32 WR-10: `# type: ignore[arg-type]` acotado, no `cast(Any, cls)` (ver
+    # el historial de la guarda reemplazada: el error es la firma de `__hash__`
+    # de `type[_SafeModel]` contra `Hashable` en el wrapper `lru_cache`).
     carriers = {
-        cls.__name__
+        cls
         for cls in shipped
         if any(models._is_mapping(h) for h in _decode.hints_for(cls).values())  # type: ignore[arg-type]
     }
     assert carriers, "expected at least InstrumentDetail / DetailedPosition / AccountReport"
 
     nested_types = {
-        nested.__name__
+        nested
         for cls in shipped
         for hint in _decode.hints_for(cls).values()  # type: ignore[arg-type]
         for nested in _model_types_in(hint)
     }
+    # Non-vacuity: the depth-2 leaves stay in the walked set, and the new
+    # currency-map carriers are both nested AND carriers.
+    names = {t.__name__ for t in nested_types}
+    assert {"InstrumentPositionReport", "DetailedAccountReport"} <= names
+    nested_carriers = carriers & nested_types
+    assert {c.__name__ for c in nested_carriers} >= {"AvailableToOperateCash", "CurrencyBalance"}
 
-    # Non-vacuity: the depth-2 leaves Plan 37-03 introduced must actually be IN
-    # the guarded set now. The one-level walk this replaces did not contain them,
-    # which is precisely why the guard had degraded into a hand-maintained
-    # checklist of today's two classes (WR-08).
-    assert {"InstrumentPositionReport", "DetailedAccountReport"} <= nested_types
+    for carrier in nested_carriers:
+        # Reached through an outer model that declares it as a nested field:
+        # the walker builds it without ``from_api``, so this is the path the
+        # depth-agnostic pass has to cover.
+        for outer in shipped:
+            hints = _decode.hints_for(outer)  # type: ignore[arg-type]
+            for fname, hint in hints.items():
+                if models._strip_optional(hint) is not carrier:
+                    continue
+                built = outer.from_api({fname: {}})
+                inner = getattr(built, fname)
+                assert isinstance(inner, carrier)
+                for f in dataclasses.fields(carrier):
+                    if models._is_mapping(_decode.hints_for(carrier)[f.name]):
+                        assert getattr(inner, f.name) == {}, (outer.__name__, fname, f.name)
 
-    assert carriers & nested_types == set()
+
+# ---------------------------------------------------------------------------
+# Quick 261228-lg1 (0.5.0) — Order.accountId wire unwrap (option b)
+# ---------------------------------------------------------------------------
+
+
+def test_order_accountId_object_is_unwrapped_silently(caplog: pytest.LogCaptureFixture) -> None:
+    """``{"id": "5208"}`` decodes to the declared ``str``, with no divergence."""
+    payload: dict[str, Any] = {"accountId": {"id": "5208"}}
+    snapshot = {"accountId": {"id": "5208"}}
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        order = models.Order.from_api(payload)
+
+    assert order.accountId == "5208"
+    assert isinstance(order.accountId, str)
+    assert _divergences(caplog) == []
+    assert payload == snapshot, "the caller's payload must never be mutated"
+
+
+def test_order_accountId_plain_string_still_decodes(caplog: pytest.LogCaptureFixture) -> None:
+    """The plain-string form stays accepted, silently (backwards compatible)."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        order = models.Order.from_api({"accountId": "5208"})
+
+    assert order.accountId == "5208"
+    assert _divergences(caplog) == []
+
+
+def test_order_report_accountId_is_unwrapped_through_the_walker(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The WS path: ``orderReport`` is built by the walker without ``from_api``."""
+    payload: dict[str, Any] = {"type": "or", "orderReport": {"accountId": {"id": "30"}}}
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        frame = models.ExecutionReportFrame.from_api(payload)
+
+    assert frame.orderReport.accountId == "30"
+    assert _divergences(caplog) == []
+    assert payload == {"type": "or", "orderReport": {"accountId": {"id": "30"}}}
+
+
+@pytest.mark.parametrize("wrapper", [{"id": "1", "x": 2}, {"foo": 1}, {}])
+def test_order_accountId_unknown_object_shape_is_still_reported(
+    caplog: pytest.LogCaptureFixture, wrapper: dict[str, Any]
+) -> None:
+    """Only an object whose key set is exactly ``{"id"}`` is unwrapped (T-lg1-01)."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        order = models.Order.from_api({"accountId": wrapper})
+
+    assert (".accountId", "type") in _pairs(caplog)
+    assert order.accountId == wrapper  # type: ignore[comparison-overlap]  # scalar_passthrough
+
+
+def test_order_accountId_non_str_id_is_unwrapped_then_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``{"id": 5208}`` unwraps to ``5208`` and the walker's str check reports it."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        order = models.Order.from_api({"accountId": {"id": 5208}})
+
+    assert order.accountId == 5208  # type: ignore[comparison-overlap]  # scalar_passthrough
+    assert _pairs(caplog) == [(".accountId", "type")]
+
+
+def test_order_list_accountId_is_unwrapped_in_every_element() -> None:
+    """A ``list[Model]`` hint is normalized element by element."""
+
+    @dataclass(frozen=True)
+    class _Orders(_SafeModel):
+        orders: list[models.Order] = field(default_factory=list)
+
+    payload: dict[str, Any] = {"orders": [{"accountId": {"id": "1"}}, {"accountId": "2"}]}
+    obj = _Orders.from_api(payload)
+
+    assert [o.accountId for o in obj.orders] == ["1", "2"]
+    assert payload["orders"][0] == {"accountId": {"id": "1"}}
+
+
+# ---------------------------------------------------------------------------
+# Quick 261228-lg1 (0.5.0) — depth-agnostic mapping pass
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _DeepInner(_SafeModel):
+    m: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _DeepMid(_SafeModel):
+    inner: _DeepInner = field(default_factory=_DeepInner.empty)
+    label: str | None = None
+
+
+@dataclass(frozen=True)
+class _DeepOuter(_SafeModel):
+    entries: dict[str, _DeepMid] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _DeepTyped(_SafeModel):
+    leaves: dict[str, _TickLike] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _DeepTypedHolder(_SafeModel):
+    holder: _DeepTyped = field(default_factory=_DeepTyped.empty)
+
+
+def test_nested_leaf_map_is_decoded(caplog: pytest.LogCaptureFixture) -> None:
+    """A ``dict[str, float]`` at depth 3 is decoded (``int`` widened to ``float``)."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        obj = _DeepOuter.from_api({"entries": {"0": {"inner": {"m": {"a": 1, "b": 2.5}}}}})
+
+    m = obj.entries["0"].inner.m
+    assert m == {"a": 1.0, "b": 2.5}
+    assert isinstance(m["a"], float)
+    assert _divergences(caplog) == []
+
+
+def test_nested_absent_map_answers_empty_dict(caplog: pytest.LogCaptureFixture) -> None:
+    """An absent nested map is ``{}``, never ``None`` (the 0.4.0 passthrough bug)."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        obj = _DeepOuter.from_api({"entries": {"0": {"inner": {}}}})
+
+    assert obj.entries["0"].inner.m == {}
+
+
+def test_nested_non_dict_map_reports_one_type_record_rooted_at_outer_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A non-dict nested map answers ``{}`` plus ONE ``type`` record, outer-rooted."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        obj = _DeepOuter.from_api({"entries": {"0": {"inner": {"m": "nope"}}}})
+
+    assert obj.entries["0"].inner.m == {}
+    assert _pairs(caplog) == [(".entries{}.inner.m", "type")]
+    (record,) = _divergences(caplog)
+    assert record.model == "_DeepInner"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("inner", [None, "absent"])
+def test_nested_null_or_absent_model_emits_nothing(
+    caplog: pytest.LogCaptureFixture, inner: str | None
+) -> None:
+    """Lock 8 / NOBJ-02: a null or absent nested object reports NOTHING."""
+    mid: dict[str, Any] = {"label": "x"} if inner == "absent" else {"inner": None, "label": "x"}
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        obj = _DeepOuter.from_api({"entries": {"0": mid}})
+
+    assert obj.entries["0"].inner.m == {}
+    assert _divergences(caplog) == []
+
+
+def test_nested_mapping_of_models_yields_instances(caplog: pytest.LogCaptureFixture) -> None:
+    """``dict[str, Model]`` at depth >= 2 yields model instances, not raw dicts."""
+    with caplog.at_level(logging.DEBUG, logger="matriz_client"):
+        obj = _DeepTypedHolder.from_api({"holder": {"leaves": {"0": {"tick": 1}}}})
+
+    leaf = obj.holder.leaves["0"]
+    assert isinstance(leaf, _TickLike)
+    assert leaf.tick == 1.0
+    assert _divergences(caplog) == []
+
+
+def test_nested_carrier_empty_is_chain_safe() -> None:
+    """``empty()`` of a carrier-of-carriers answers ``{}`` for every nested map."""
+    assert _DeepTypedHolder.empty().holder.leaves == {}
+    assert not _DeepTypedHolder.empty()
 
 
 # ---------------------------------------------------------------------------
@@ -1232,10 +1406,18 @@ def test_report_chain_over_two_open_key_levels_never_raises() -> None:
 # two — the asymmetry with ``report`` is measured (37-RESEARCH F-7/F-8) and must
 # not be collapsed in either direction.
 _VENDOR_ACCOUNT_ENTRY: dict[str, Any] = {
-    # Deferred per D-07: two nested open-keyed objects, ``:1828-1859`` and
-    # ``:1860-1887``. They must arrive as non-fatal ``extra`` divergences.
+    # Deferred per D-07 until 0.5.0; modelled since quick 261228-lg1
+    # (``:1828-1859`` and ``:1860-1887``). Only ``credit`` stays unmodelled and
+    # must arrive as a non-fatal ``extra`` divergence.
     "currencyBalance": {"detailedCurrencyBalance": {"ARS": {"consumed": 0, "available": 1}}},
-    "availableToOperate": {"cash": {"totalCash": 103250600}, "movements": 0, "credit": None},
+    # ``detailedCash`` (``:1863-1873``) is carried since 0.5.0: it is a declared
+    # map now, and an ABSENT map inside a present object is a ``missing``
+    # divergence (fatal under strict), exactly as for a top-level map.
+    "availableToOperate": {
+        "cash": {"totalCash": 103250600, "detailedCash": {"ARS": 100000000, "USD D": 10000}},
+        "movements": 0,
+        "credit": None,
+    },
     # The declared roster — ``Primary-API.md:1888``.
     "settlementDate": 1669950000000,
 }
@@ -1258,10 +1440,12 @@ _VENDOR_ACCOUNT_DATA: dict[str, Any] = {
     "dailyDiff": -184777,
     "uncoveredMargin": 0,
     # ``hasError`` / ``errorDetail`` / ``lastCalculation`` (``:1891-1893``) are
-    # DELIBERATELY omitted: none is a declared ``AccountReport`` field, so each
-    # would add an ``extra`` record at the OUTER model and blur the inner-extra
-    # count the strict-mode test below asserts. Their absence is not a claim
-    # that the vendor omits them.
+    # DELIBERATELY omitted. Before 0.5.0 none was a declared ``AccountReport``
+    # field; ``hasError`` and ``lastCalculation`` are declared now, but
+    # ``errorDetail`` is not and would add an OUTER ``extra`` record that blurs
+    # the inner-extra count the strict-mode test below asserts. The live-shape
+    # tests (``test_live_shapes_0_5_0.py``) cover the declared two. Their
+    # absence here is not a claim that the vendor omits them.
 }
 
 
@@ -1276,25 +1460,40 @@ def test_account_report_detailedAccountReports_decodes_the_vendor_sample_at_one_
     assert entry.settlementDate == 1669950000000
 
 
-def test_detailedAccountReports_deferred_objects_are_non_fatal_extras(
+def test_detailedAccountReports_remaining_unmodelled_key_is_a_non_fatal_extra(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """D-07 / T-37-12: the two deferred nested objects are reported, never raised."""
+    """T-37-12 after 0.5.0: only the still-unmodelled ``credit`` is an extra.
+
+    Was ``test_detailedAccountReports_deferred_objects_are_non_fatal_extras``,
+    which pinned the two D-07-deferred subtrees (``currencyBalance`` and
+    ``availableToOperate``) as ``extra`` records of ``DetailedAccountReport``.
+    Quick 261228-lg1 models both from the live bbsa shape, so the expected
+    extras are recomputed from the fixture: the only key it carries that no
+    model declares is ``availableToOperate.credit`` (``null`` in the vendor
+    sample, type unknown, deliberately not modelled). Strict mode stays
+    non-fatal for it.
+    """
     _decode.STRICT_DECODE.set(True)
     _decode.DECODE_SCOPE.set(_decode.DecodeScope())
     with caplog.at_level(logging.DEBUG, logger="matriz_client"):
         obj = models.AccountReport.from_api(_VENDOR_ACCOUNT_DATA)
 
     entry = obj.detailedAccountReports["0"]
-    assert not hasattr(entry, "currencyBalance")
+    assert isinstance(entry.currencyBalance, models.CurrencyBalance)
+    assert isinstance(
+        entry.currencyBalance.detailedCurrencyBalance["ARS"], models.CurrencyBalanceDetail
+    )
+    assert entry.availableToOperate.cash.totalCash == 103250600.0
+    assert not hasattr(entry.availableToOperate, "credit")
     extras = [r for r in _divergences(caplog) if r.divergence == "extra"]  # type: ignore[attr-defined]
     # WR-04: ONE level of open keys here (vs. two on ``report``), rendered as the
     # index-free ``{}`` marker rather than the key itself.
     assert {r.field_path for r in extras} == {  # type: ignore[attr-defined]
-        ".detailedAccountReports{}.currencyBalance",
-        ".detailedAccountReports{}.availableToOperate",
+        ".detailedAccountReports{}.availableToOperate.credit",
     }
-    assert {r.model for r in extras} == {"DetailedAccountReport"}  # type: ignore[attr-defined]
+    assert {r.model for r in extras} == {"AvailableToOperate"}  # type: ignore[attr-defined]
+    assert [r for r in _divergences(caplog) if r.divergence != "extra"] == []  # type: ignore[attr-defined]
 
 
 def test_account_report_portfolio_decodes_as_a_float_scalar(
@@ -1348,7 +1547,15 @@ def test_the_mapping_axis_touches_exactly_one_field_on_account_report(
     monkeypatch.setattr(models, "_mapping_value", spy)
     models.AccountReport.from_api(_VENDOR_ACCOUNT_DATA)
 
-    assert seen == [".detailedAccountReports"]
+    # Quick 261228-lg1: the axis is depth-agnostic now, so it also visits the
+    # nested currency maps of each entry. The TOP-LEVEL claim is unchanged:
+    # exactly one ``AccountReport`` field, and never ``portfolio``.
+    assert [p for p in seen if "{}" not in p] == [".detailedAccountReports"]
+    assert sorted(p for p in seen if "{}" in p) == [
+        ".detailedAccountReports{}.availableToOperate.cash.detailedCash",
+        ".detailedAccountReports{}.currencyBalance.detailedCurrencyBalance",
+    ]
+    assert not any("portfolio" in p for p in seen)
 
 
 def test_account_report_chain_never_raises_for_any_payload_shape() -> None:
