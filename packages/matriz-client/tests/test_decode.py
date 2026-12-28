@@ -842,6 +842,7 @@ def test_every_nested_mapping_carrying_model_decodes_its_maps() -> None:
     names = {t.__name__ for t in nested_types}
     assert {"InstrumentPositionReport", "DetailedAccountReport"} <= names
     nested_carriers = carriers & nested_types
+    assert {c.__name__ for c in nested_carriers} >= {"AvailableToOperateCash", "CurrencyBalance"}
 
     for carrier in nested_carriers:
         # Reached through an outer model that declares it as a nested field:
@@ -1405,10 +1406,18 @@ def test_report_chain_over_two_open_key_levels_never_raises() -> None:
 # two — the asymmetry with ``report`` is measured (37-RESEARCH F-7/F-8) and must
 # not be collapsed in either direction.
 _VENDOR_ACCOUNT_ENTRY: dict[str, Any] = {
-    # Deferred per D-07: two nested open-keyed objects, ``:1828-1859`` and
-    # ``:1860-1887``. They must arrive as non-fatal ``extra`` divergences.
+    # Deferred per D-07 until 0.5.0; modelled since quick 261228-lg1
+    # (``:1828-1859`` and ``:1860-1887``). Only ``credit`` stays unmodelled and
+    # must arrive as a non-fatal ``extra`` divergence.
     "currencyBalance": {"detailedCurrencyBalance": {"ARS": {"consumed": 0, "available": 1}}},
-    "availableToOperate": {"cash": {"totalCash": 103250600}, "movements": 0, "credit": None},
+    # ``detailedCash`` (``:1863-1873``) is carried since 0.5.0: it is a declared
+    # map now, and an ABSENT map inside a present object is a ``missing``
+    # divergence (fatal under strict), exactly as for a top-level map.
+    "availableToOperate": {
+        "cash": {"totalCash": 103250600, "detailedCash": {"ARS": 100000000, "USD D": 10000}},
+        "movements": 0,
+        "credit": None,
+    },
     # The declared roster — ``Primary-API.md:1888``.
     "settlementDate": 1669950000000,
 }
@@ -1431,10 +1440,12 @@ _VENDOR_ACCOUNT_DATA: dict[str, Any] = {
     "dailyDiff": -184777,
     "uncoveredMargin": 0,
     # ``hasError`` / ``errorDetail`` / ``lastCalculation`` (``:1891-1893``) are
-    # DELIBERATELY omitted: none is a declared ``AccountReport`` field, so each
-    # would add an ``extra`` record at the OUTER model and blur the inner-extra
-    # count the strict-mode test below asserts. Their absence is not a claim
-    # that the vendor omits them.
+    # DELIBERATELY omitted. Before 0.5.0 none was a declared ``AccountReport``
+    # field; ``hasError`` and ``lastCalculation`` are declared now, but
+    # ``errorDetail`` is not and would add an OUTER ``extra`` record that blurs
+    # the inner-extra count the strict-mode test below asserts. The live-shape
+    # tests (``test_live_shapes_0_5_0.py``) cover the declared two. Their
+    # absence here is not a claim that the vendor omits them.
 }
 
 
@@ -1449,25 +1460,40 @@ def test_account_report_detailedAccountReports_decodes_the_vendor_sample_at_one_
     assert entry.settlementDate == 1669950000000
 
 
-def test_detailedAccountReports_deferred_objects_are_non_fatal_extras(
+def test_detailedAccountReports_remaining_unmodelled_key_is_a_non_fatal_extra(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """D-07 / T-37-12: the two deferred nested objects are reported, never raised."""
+    """T-37-12 after 0.5.0: only the still-unmodelled ``credit`` is an extra.
+
+    Was ``test_detailedAccountReports_deferred_objects_are_non_fatal_extras``,
+    which pinned the two D-07-deferred subtrees (``currencyBalance`` and
+    ``availableToOperate``) as ``extra`` records of ``DetailedAccountReport``.
+    Quick 261228-lg1 models both from the live bbsa shape, so the expected
+    extras are recomputed from the fixture: the only key it carries that no
+    model declares is ``availableToOperate.credit`` (``null`` in the vendor
+    sample, type unknown, deliberately not modelled). Strict mode stays
+    non-fatal for it.
+    """
     _decode.STRICT_DECODE.set(True)
     _decode.DECODE_SCOPE.set(_decode.DecodeScope())
     with caplog.at_level(logging.DEBUG, logger="matriz_client"):
         obj = models.AccountReport.from_api(_VENDOR_ACCOUNT_DATA)
 
     entry = obj.detailedAccountReports["0"]
-    assert not hasattr(entry, "currencyBalance")
+    assert isinstance(entry.currencyBalance, models.CurrencyBalance)
+    assert isinstance(
+        entry.currencyBalance.detailedCurrencyBalance["ARS"], models.CurrencyBalanceDetail
+    )
+    assert entry.availableToOperate.cash.totalCash == 103250600.0
+    assert not hasattr(entry.availableToOperate, "credit")
     extras = [r for r in _divergences(caplog) if r.divergence == "extra"]  # type: ignore[attr-defined]
     # WR-04: ONE level of open keys here (vs. two on ``report``), rendered as the
     # index-free ``{}`` marker rather than the key itself.
     assert {r.field_path for r in extras} == {  # type: ignore[attr-defined]
-        ".detailedAccountReports{}.currencyBalance",
-        ".detailedAccountReports{}.availableToOperate",
+        ".detailedAccountReports{}.availableToOperate.credit",
     }
-    assert {r.model for r in extras} == {"DetailedAccountReport"}  # type: ignore[attr-defined]
+    assert {r.model for r in extras} == {"AvailableToOperate"}  # type: ignore[attr-defined]
+    assert [r for r in _divergences(caplog) if r.divergence != "extra"] == []  # type: ignore[attr-defined]
 
 
 def test_account_report_portfolio_decodes_as_a_float_scalar(
@@ -1521,7 +1547,15 @@ def test_the_mapping_axis_touches_exactly_one_field_on_account_report(
     monkeypatch.setattr(models, "_mapping_value", spy)
     models.AccountReport.from_api(_VENDOR_ACCOUNT_DATA)
 
-    assert seen == [".detailedAccountReports"]
+    # Quick 261228-lg1: the axis is depth-agnostic now, so it also visits the
+    # nested currency maps of each entry. The TOP-LEVEL claim is unchanged:
+    # exactly one ``AccountReport`` field, and never ``portfolio``.
+    assert [p for p in seen if "{}" not in p] == [".detailedAccountReports"]
+    assert sorted(p for p in seen if "{}" in p) == [
+        ".detailedAccountReports{}.availableToOperate.cash.detailedCash",
+        ".detailedAccountReports{}.currencyBalance.detailedCurrencyBalance",
+    ]
+    assert not any("portfolio" in p for p in seen)
 
 
 def test_account_report_chain_never_raises_for_any_payload_shape() -> None:

@@ -62,14 +62,22 @@ _DETAILED_POSITION: dict[str, Any] = {
 
 # ``detailedAccountReports[key]`` per documentation/Primary-API.md:1817-1895.
 # ``currencyBalance`` (``:1828-1868``) and ``availableToOperate`` (``:1869-1888``)
-# are the two subtrees D-07 deferred.
+# were the two subtrees D-07 deferred; matriz-client 0.5.0 (quick 261228-lg1)
+# models both from the live bbsa shape. What the roster still drops is
+# ``availableToOperate.credit`` (``null`` in the vendor sample, type unknown), plus
+# any key the vendor adds inside the open-keyed currency maps.
 _ACCOUNT_DATA: dict[str, Any] = {
     "accountName": "REM7374",
     "detailedAccountReports": {
         "0": {
             "settlementDate": 1669950000000,
-            "currencyBalance": {},
-            "availableToOperate": {},
+            "currencyBalance": {
+                "detailedCurrencyBalance": {"ARS": {"consumed": 0, "available": 1, "vendorNew": 7}}
+            },
+            "availableToOperate": {
+                "cash": {"totalCash": 1, "detailedCash": {"ARS": 1}},
+                "credit": None,
+            },
         }
     },
 }
@@ -103,10 +111,22 @@ def test_the_differ_descends_two_levels_of_open_keys_into_report() -> None:
 
 
 def test_the_differ_descends_one_level_into_detailed_account_reports() -> None:
-    """``AccountReport.detailedAccountReports`` is ONE level, and both deferred keys show."""
+    """``AccountReport.detailedAccountReports`` is ONE level, and dropped keys below it show.
+
+    Until 0.5.0 this asserted the two D-07-deferred subtrees (``currencyBalance``,
+    ``availableToOperate``) as wire-only at ``.detailedAccountReports{}``. Both are
+    declared now (quick 261228-lg1), so the assertion moved one level down, to
+    what the roster still drops: ``credit`` inside ``availableToOperate`` and a
+    vendor key inside the open-keyed ``detailedCurrencyBalance`` map.
+    """
     found = _wire_only(_ACCOUNT_DATA, AccountReport)
-    assert (".detailedAccountReports{}", "currencyBalance") in found
-    assert (".detailedAccountReports{}", "availableToOperate") in found
+    assert (".detailedAccountReports{}", "currencyBalance") not in found
+    assert (".detailedAccountReports{}", "availableToOperate") not in found
+    assert (".detailedAccountReports{}.availableToOperate", "credit") in found
+    assert (
+        ".detailedAccountReports{}.currencyBalance.detailedCurrencyBalance{}",
+        "vendorNew",
+    ) in found
 
 
 def test_the_differ_descends_into_tick_price_ranges() -> None:

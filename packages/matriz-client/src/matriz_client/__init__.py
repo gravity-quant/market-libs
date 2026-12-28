@@ -62,6 +62,10 @@ from matriz_client.exceptions import (  # noqa: E402
 from matriz_client.models import (  # noqa: E402
     AccountId,
     AccountReport,
+    AvailableToOperate,
+    AvailableToOperateCash,
+    CurrencyBalance,
+    CurrencyBalanceDetail,
     DetailedAccountReport,
     DetailedPosition,
     ExecutionReportFrame,
@@ -115,11 +119,15 @@ __all__ = [
     # REST AsyncClient (Phase 10 Plan 10-02 — full REST surface; Plan 6 stub grown)
     "AsyncClient",
     "AuthenticationError",
+    "AvailableToOperate",
+    "AvailableToOperateCash",
     # Types — Literals
     "CFICode",
     # REST Client class (Phase 6 Plan 06)
     "Client",
     "Currency",
+    "CurrencyBalance",
+    "CurrencyBalanceDetail",
     "DetailedAccountReport",
     "DetailedPosition",
     "ExecutionReportFrame",

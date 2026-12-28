@@ -57,6 +57,10 @@ from matriz_client.types import (
 __all__ = [
     "AccountId",
     "AccountReport",
+    "AvailableToOperate",
+    "AvailableToOperateCash",
+    "CurrencyBalance",
+    "CurrencyBalanceDetail",
     "DetailedAccountReport",
     "DetailedPosition",
     "ExecutionReportFrame",
@@ -890,6 +894,15 @@ class Order(_SafeModel):
     leavesQty: float | None = None
     status: OrderStatus | None = None
     text: str | None = None
+    # 0.5.0 (quick 261228-lg1): fields observed live against bbsa with 0.4.0,
+    # appended at the END so the existing positional order is preserved.
+    displayQty: int | None = None
+    # TEXT on the wire (e.g. ``"true"``), not a JSON boolean — declared ``str``
+    # so the observed shape decodes silently. Do not coerce to ``bool``.
+    iceberg: str | None = None
+    numericOrderId: str | None = None
+    originatingUsername: str | None = None
+    secondaryTradeID: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1126,53 +1139,105 @@ class DetailedPosition(_SafeModel):
 
 
 @dataclass(frozen=True)
+class AvailableToOperateCash(_SafeModel):
+    """``availableToOperate.cash`` of a :class:`DetailedAccountReport` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1) from the live bbsa account report observed
+    with 0.4.0, corroborated by ``documentation/Primary-API.md:1861-1873``.
+    ``detailedCash`` is keyed by currency; the keys are DYNAMIC (observed:
+    ``"ARS"``, ``"U$S"``, ``"USD C"``, ``"USD D"``, ``"USD DB"``, ``"USD G"``,
+    ``"USD MtR"``, ``"USD R"``, ``"USD UY"``; the vendor sample also shows
+    ``"ARS BCRA"`` and ``"EUR"``), so it is a ``dict[str, float]``, never fixed
+    fields. ``int`` amounts are widened to ``float`` silently by the walker.
+    """
+
+    totalCash: float | None = None
+    detailedCash: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AvailableToOperate(_SafeModel):
+    """``availableToOperate`` of a :class:`DetailedAccountReport` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1); see :class:`AvailableToOperateCash` for
+    provenance. ``cash`` is a non-optional Null Object (an absent or null
+    ``cash`` answers the empty, falsy model) because the Phase 38 surface gate
+    forbids ``Model | None`` fields. The vendor sample's ``credit`` (``null``
+    there, absent from the live shape, type unknown) is NOT modelled: if it
+    arrives it is reported as a non-fatal ``extra`` divergence.
+    """
+
+    cash: AvailableToOperateCash = field(default_factory=AvailableToOperateCash.empty)
+    movements: float | None = None
+    total: float | None = None
+    pendingMovements: float | None = None
+
+
+@dataclass(frozen=True)
+class CurrencyBalanceDetail(_SafeModel):
+    """One currency entry of ``currencyBalance.detailedCurrencyBalance`` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1), from the live bbsa shape and
+    ``documentation/Primary-API.md:1828-1859``.
+    """
+
+    consumed: float | None = None
+    available: float | None = None
+
+
+@dataclass(frozen=True)
+class CurrencyBalance(_SafeModel):
+    """``currencyBalance`` of a :class:`DetailedAccountReport` (§9.3).
+
+    Added in 0.5.0 (quick 261228-lg1). ``detailedCurrencyBalance`` is keyed by
+    currency with DYNAMIC keys (see :class:`AvailableToOperateCash`), so it is a
+    ``dict[str, CurrencyBalanceDetail]``; each value decodes to a model
+    instance, never a raw dict, through the depth-agnostic mapping pass.
+    """
+
+    detailedCurrencyBalance: dict[str, CurrencyBalanceDetail] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class DetailedAccountReport(_SafeModel):
     """One ``detailedAccountReports[key]`` entry of :class:`AccountReport` (§9.3).
 
-    **Provenance: vendor-documented, UNMEASURED (D-04a's third class).** The
-    field set is transcribed from ``documentation/Primary-API.md:1888`` inside
-    the ``GET /rest/risk/accountReport/REM7374`` sample at ``:1817-1895``. This
-    is **not** a capture: *no live observation of this payload exists anywhere in
-    this repo*, and none can be produced while ``LIVE-MATZ-33`` stands —
-    ``main_matriz.py`` asserts the remarkets hostname (D-MATZ-33) and that assert
-    is not bypassed. Nobody has seen this shape on the wire. Real verification is
-    deferred to Phase 39 / ``LIVE-NOBJ-01``.
+    **Provenance (0.5.0, quick 261228-lg1).** The roster now has three fields:
+    ``settlementDate`` (``documentation/Primary-API.md:1888``) and the two
+    subtrees ``availableToOperate`` and ``currencyBalance``. Those two were
+    DEFERRED in Phase 37 (D-07) as unobserved; they are no longer deferred. Their
+    shape is the LIVE bbsa account report observed with matriz-client 0.4.0,
+    where each surfaced as a ``decode divergence``, corroborated by the vendor
+    sample at ``Primary-API.md:1828-1887``. Both carry open-keyed currency maps,
+    modelled as ``dict[str, ...]`` rather than fixed fields, and decoded by the
+    depth-agnostic mapping pass (``_apply_mapping_policy``) at depth 3 and 4.
 
-    **The deferred subtrees, named so they stay discoverable.** The sample's
-    entry also carries ``currencyBalance`` (``:1828-1859``, an open-keyed
-    ``detailedCurrencyBalance`` map of ``{consumed, available}`` pairs) and
-    ``availableToOperate`` (``:1860-1887``, a ``cash`` object with its own
-    open-keyed ``detailedCash`` map plus four siblings). D-07 defers **both**
-    rather than modelling open-keyed trees nobody has measured. Destination:
-    Phase 39 / ``LIVE-NOBJ-01``.
+    Both object-valued fields are non-optional Null Objects
+    (``field(default_factory=X.empty)``): an absent or null subtree answers the
+    empty, falsy model, never ``None``, because the Phase 38 surface gate
+    (``tools/check_surface_types.py``) forbids ``Model | None``. Only scalar
+    fields default to ``None``.
 
-    **The cost of the closed roster, disclosed (T-37-12).**
-    ``detailedAccountReports`` used to be a ``dict[str, Any]`` passthrough where
-    every key the vendor sent was readable. It is a closed dataclass now, so the
-    two deferred objects — and any key the vendor adds later — are DISCARDED:
-    their values never reach the caller. Detection is not silent, on both
-    mechanisms: the decoder emits a non-fatal ``extra`` divergence per key
-    (reported, never raised, not even under ``strict_decode``), and probe 20 of
-    ``main_matriz.py`` diffs the wire against this roster through
-    ``verification/safemodel_diff.py``, filing a ``SHAPE`` finding in the
-    append-only ``.planning/verification/matriz-client-findings.md`` — where
-    Phase 37 also filed this roster as declared-but-unobserved. The differ half
-    only became reachable when the Phase 37 code review gave that helper a
-    mapping branch (WR-06); before it, this class sat behind a shape the differ
-    could not descend.
+    **What is still not modelled.** ``availableToOperate.credit`` (``null`` in
+    the vendor sample, absent from the live shape, type unknown) and the outer
+    ``errorDetail`` are left out on purpose. If they arrive they are reported as
+    non-fatal ``extra`` divergences (reported, never raised, not even under
+    ``strict_decode``) and probe 20 of ``main_matriz.py`` diffs the wire against
+    this roster through ``verification/safemodel_diff.py``. The roster stays
+    closed: a key the vendor adds later is discarded from the model and
+    reported the same way (T-37-12).
 
     This entry sits under **ONE** level of vendor-open keys, unlike
     :class:`InstrumentPositionReport` which sits under two. The asymmetry is
-    measured (37-RESEARCH F-7/F-8), not an oversight: forcing the two containers
-    to share a depth would fabricate a level of keys one of the samples does not
-    show.
+    measured (37-RESEARCH F-7/F-8), not an oversight.
 
-    No field is a mapping, for the same F-11 reason as
-    :class:`InstrumentPositionReport`. ``settlementDate`` is an epoch-millis
-    ``int`` on the wire and is declared ``int | None`` accordingly.
+    ``settlementDate`` is an epoch-millis ``int`` on the wire and is declared
+    ``int | None`` accordingly.
     """
 
     settlementDate: int | None = None
+    availableToOperate: AvailableToOperate = field(default_factory=AvailableToOperate.empty)
+    currencyBalance: CurrencyBalance = field(default_factory=CurrencyBalance.empty)
 
 
 @dataclass(frozen=True)
@@ -1204,6 +1269,15 @@ class AccountReport(_SafeModel):
     currentCash: float | None = None
     dailyDiff: float | None = None
     uncoveredMargin: float | None = None
+    # 0.5.0 (quick 261228-lg1): fields observed live against bbsa with 0.4.0
+    # (also at ``Primary-API.md:1891-1893``), appended at the END.
+    hasError: bool | None = None
+    # RAW value, deliberately NOT converted. The Primary API documentation never
+    # states its unit; the 13-digit samples (``1669996836647`` at
+    # ``Primary-API.md:1893``) are consistent with epoch MILLISECONDS
+    # (2022-12-02), but that is an inference, not a documented contract.
+    lastCalculation: int | None = None
+    uncoveredMarginA3: float | None = None
 
 
 # ----------------------------------------------------------------------
