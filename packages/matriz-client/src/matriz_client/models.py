@@ -75,6 +75,7 @@ __all__ = [
     "NewOrderResponse",
     "Order",
     "OrderReport",
+    "Pesos",
     "Position",
     "PrimaryWsMessage",
     "Segment",
@@ -1278,6 +1279,29 @@ class AccountReport(_SafeModel):
     # (2022-12-02), but that is an inference, not a documented contract.
     lastCalculation: int | None = None
     uncoveredMarginA3: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Pesos:
+    """ARS (pesos) available balance of an account at settlement terms 0 and 1.
+
+    Returned by ``get_pesos(account_id)`` (0.5.1, quick 261228-m19), computed
+    from ``GET /rest/risk/accountReport/{account_id}``:
+
+    - ``t0`` = ``accountData.detailedAccountReports["0"]
+      .currencyBalance.detailedCurrencyBalance["ARS"].available``;
+    - ``t1`` = the same amount of term ``"1"``. When term ``"1"`` is absent
+      (closed market) or carries no ARS ``available`` amount, ``t1 == t0``
+      (a normal case: no error, no warning).
+
+    Deliberately NOT a ``_SafeModel``: it is computed by the client, never
+    decoded from the wire, and both fields are required non-null floats. A
+    missing term ``"0"`` / ARS amount raises ``PrimaryAPIError`` instead of
+    defaulting to ``0``/``None``.
+    """
+
+    t0: float
+    t1: float
 
 
 # ----------------------------------------------------------------------

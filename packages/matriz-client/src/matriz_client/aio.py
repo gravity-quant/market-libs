@@ -84,6 +84,7 @@ from matriz_client.models import (
     MarketDataSnapshot,
     NewOrderResponse,
     Order,
+    Pesos,
     Position,
     Segment,
     Trade,
@@ -124,6 +125,7 @@ __all__ = [
     "get_order_by_exec_id",
     "get_order_history",
     "get_order_status",
+    "get_pesos",
     "get_positions",
     "get_segments",
     "get_trades",
@@ -717,6 +719,20 @@ class AsyncClient:
         resp = await self._request(spec)
         return _core.parse_get_account_report_response(resp, account_name)
 
+    async def get_pesos(self, account_id: str) -> Pesos:
+        """ARS available balance at settlement terms 0 and 1 (one HTTP call).
+
+        Endpoint: ``GET /rest/risk/accountReport/{account_id}``.
+
+        Async mirror of :meth:`matriz_client.Client.get_pesos`: if term ``"1"``
+        is absent (closed market) or carries no ARS amount, ``t1 == t0``
+        silently; a missing term ``"0"`` / ARS amount raises ``PrimaryAPIError``
+        naming the account.
+        """
+        spec = _core.build_get_pesos_request(self._state, account_id)
+        resp = await self._request(spec)
+        return _core.parse_get_pesos_response(resp, account_id)
+
 
 # ----------------------------------------------------------------------
 # Default-async-client lazy singleton + top-level shims
@@ -961,6 +977,11 @@ async def get_detailed_positions(account_name: str) -> DetailedPosition:
 
 async def get_account_report(account_name: str) -> AccountReport:
     return await _get_default().get_account_report(account_name)
+
+
+async def get_pesos(account_id: str) -> Pesos:
+    """Module-level shim for :meth:`AsyncClient.get_pesos` on the default client."""
+    return await _get_default().get_pesos(account_id)
 
 
 # ----------------------------------------------------------------------
