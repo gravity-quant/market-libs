@@ -1,10 +1,29 @@
 {
   "endpoint": "/rest/risk/position/getPositions/{account_id}",
   "client_function": "get_positions",
-  "captured_at": "2026-08-30T02:34:58.401550+00:00",
+  "captured_at": "2026-12-28T21:35:55.579527+00:00",
   "base_url": "https://api.bbsa.matrizoms.com.ar",
   "sample_params": {
     "account_id": "{account_id}"
   },
-  "schema": []
+  "schema": [
+    {
+      "buyPrice": "float",
+      "buySize": "float",
+      "instrument": {
+        "settlType": "int",
+        "symbolReference": "str"
+      },
+      "originalBuyPrice": "float",
+      "originalBuySize": "float",
+      "originalSellPrice": "float",
+      "originalSellSize": "int",
+      "sellPrice": "float",
+      "sellSize": "float",
+      "symbol": "str",
+      "totalDailyDiff": "float",
+      "totalDiff": "float",
+      "tradingSymbol": "str"
+    }
+  ]
 }

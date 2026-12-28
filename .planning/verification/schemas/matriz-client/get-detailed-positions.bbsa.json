@@ -1,7 +1,7 @@
 {
   "endpoint": "/rest/risk/detailedPosition/{account_id}",
   "client_function": "get_detailed_positions",
-  "captured_at": "2026-08-30T02:34:58.402652+00:00",
+  "captured_at": "2026-12-28T21:35:55.583717+00:00",
   "base_url": "https://api.bbsa.matrizoms.com.ar",
   "sample_params": {
     "account_id": "{account_id}"
@@ -9,6 +9,45 @@
   "schema": {
     "account": "str",
     "lastCalculation": "int",
-    "report": {}
+    "report": {
+      "<key>": {
+        "<key>": {
+          "detailedPositions": [
+            {
+              "buyCurrentSize": "float",
+              "buyFilledPrice": "float",
+              "buyFilledSize": "float",
+              "buyInitialPrice": "float",
+              "buyInitialSize": "float",
+              "contractMultiplier": "float",
+              "contractSize": "float",
+              "contractType": "str",
+              "currency": "str",
+              "exchangeRate": "float",
+              "marketPrice": "float",
+              "marketValue": "float",
+              "priceConversionFactor": "float",
+              "sellCurrentSize": "float",
+              "sellFilledPrice": "float",
+              "sellFilledSize": "float",
+              "sellInitialPrice": "int",
+              "sellInitialSize": "float",
+              "settlType": "int",
+              "settlementDate": "int",
+              "symbolReference": "str",
+              "totalCurrentSize": "float",
+              "totalFilledSize": "float",
+              "totalInitialSize": "float",
+              "tradingSymbol": "str"
+            }
+          ],
+          "instrumentCurrentSize": "float",
+          "instrumentFilledSize": "float",
+          "instrumentInitialSize": "float",
+          "instrumentMarketValue": "float"
+        }
+      }
+    },
+    "totalMarketValue": "float"
   }
 }

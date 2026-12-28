@@ -1,58 +1,15 @@
 {
   "slug": "matriz-client",
   "driver": "main_matriz.py",
-  "captured_at": "2026-12-28T20:30:13.328763+00:00",
+  "captured_at": "2026-12-28T21:36:04.394868+00:00",
   "counts": {
-    "PASS": 42,
+    "PASS": 47,
     "FAIL": 0,
-    "SKIPPED": 10,
-    "FINDING": 2
+    "SKIPPED": 7,
+    "FINDING": 0
   },
   "probes_executed": 54,
-  "n_triples": 7,
-  "triples": [
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".securityId",
-      "extra"
-    ],
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".securityIdSource",
-      "extra"
-    ],
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".securityType",
-      "extra"
-    ],
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".settlType",
-      "extra"
-    ],
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".strike",
-      "extra"
-    ],
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".symbol",
-      "extra"
-    ],
-    [
-      "matriz-client",
-      "InstrumentDetail",
-      ".underlying",
-      "extra"
-    ]
-  ],
+  "n_triples": 0,
+  "triples": [],
   "skipped": null
 }

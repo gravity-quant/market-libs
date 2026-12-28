@@ -1,7 +1,7 @@
 {
   "endpoint": "/rest/instruments/details",
   "client_function": "get_instruments_details",
-  "captured_at": "2026-08-30T02:34:58.395523+00:00",
+  "captured_at": "2026-12-28T21:35:55.568636+00:00",
   "base_url": "https://api.bbsa.matrizoms.com.ar",
   "sample_params": {},
   "schema": [
@@ -17,7 +17,7 @@
       "instrumentPricePrecision": "int",
       "instrumentSizePrecision": "int",
       "lowLimitPrice": "float",
-      "maturityDate": "NoneType",
+      "maturityDate": "str",
       "maxTradeVol": "int",
       "minPriceIncrement": "float",
       "minTradeVol": "int",
@@ -38,7 +38,7 @@
       "strike": "NoneType",
       "symbol": "NoneType",
       "tickPriceRanges": {
-        "0": {
+        "<key>": {
           "lowerLimit": "int",
           "tick": "float",
           "upperLimit": "NoneType"
