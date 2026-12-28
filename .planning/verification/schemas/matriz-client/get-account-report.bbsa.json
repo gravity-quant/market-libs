@@ -1,7 +1,7 @@
 {
   "endpoint": "/rest/risk/accountReport/{account_id}",
   "client_function": "get_account_report",
-  "captured_at": "2026-08-30T02:34:58.403471+00:00",
+  "captured_at": "2026-12-28T21:35:55.584892+00:00",
   "base_url": "https://api.bbsa.matrizoms.com.ar",
   "sample_params": {
     "account_id": "{account_id}"
@@ -13,10 +13,12 @@
     "currentCash": "float",
     "dailyDiff": "float",
     "detailedAccountReports": {
-      "0": {
+      "<key>": {
         "availableToOperate": {
           "cash": {
-            "detailedCash": {},
+            "detailedCash": {
+              "<key>": "float"
+            },
             "totalCash": "float"
           },
           "movements": "float",
@@ -24,7 +26,12 @@
           "total": "float"
         },
         "currencyBalance": {
-          "detailedCurrencyBalance": {}
+          "detailedCurrencyBalance": {
+            "<key>": {
+              "available": "float",
+              "consumed": "float"
+            }
+          }
         },
         "settlementDate": "int"
       }
@@ -33,7 +40,8 @@
     "lastCalculation": "int",
     "margin": "int",
     "ordersMargin": "float",
-    "portfolio": "int",
-    "uncoveredMargin": "float"
+    "portfolio": "float",
+    "uncoveredMargin": "float",
+    "uncoveredMarginA3": "float"
   }
 }

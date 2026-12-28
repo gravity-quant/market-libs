@@ -25,11 +25,12 @@ D-MATZ-33 (``_VENUE_ALLOWLIST``: remarkets o bbsa; nunca producción). Ejercita
 **Phase 10 LIVE-02 extension (REFAC-04):** ``matriz_client.aio`` async REST
 surface landed in Plan 10-02 + 10-03. This driver now runs paired sync↔async
 probes (D-06 interleaved pattern, mirror ``main_iol.py``) covering the
-**REST-only subset** of the matriz surface. The async paridad scope per
-CONTEXT D-09 excludes (a) WebSocket-mediated order entry (``ws_*``) and
-(b) Risk API ``auth_basic`` endpoints (``get_positions``,
-``get_detailed_positions``, ``get_account_report``) — those are Phase 11
-CR-08 scope. A single ``asyncio.run(_async_main(...))`` orchestrates all
+REST surface of matriz. The async paridad scope per CONTEXT D-09 excludes
+WebSocket-mediated order entry (``ws_*``). Since quick 261228-ozz
+(matriz-client 0.5.3) the Risk API ``auth_basic`` endpoints
+(``get_positions``, ``get_detailed_positions``, ``get_account_report``) run
+for real on ``aio`` too, spaced by ``_arisk_pause`` and SKIPPED without
+``PRIMARY_ACCOUNT``, and are paired by the paridad reporter. A single ``asyncio.run(_async_main(...))`` orchestrates all
 async probes (D-IOL-6 mirror) and the final paridad reporter compares the
 PASS/FINDING/SKIPPED outcome sets between sync and async.
 
@@ -66,7 +67,9 @@ Variables de entorno (ver ``packages/matriz-client/.env.example``):
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import contextlib
+import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -74,10 +77,12 @@ import logging
 import os
 import sys
 import time
+import types
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Union, cast, get_args, get_origin, get_type_hints
 from urllib.parse import urlsplit
 
 import httpx
@@ -304,6 +309,38 @@ _SCHEMA_FILES: dict[str, str] = {
     "get_detailed_positions": "get-detailed-positions",
     "get_account_report": "get-account-report",
 }
+
+# quick 261228-ozz (matriz-client 0.5.3): modelo SafeModel de cada payload de
+# :data:`_SCHEMA_FILES` y si el payload (ya desenvuelto) es una LISTA de ese
+# modelo. Sale de los tipos de retorno del cliente (``_core.parse_*``). Lo usa
+# :func:`_open_key_paths` para derivar los mapas de claves dinámicas que la
+# comparación de snapshots tolera. Mismas claves que ``_SCHEMA_FILES`` (lock en
+# ``verification/test_main_matriz_0_5_3.py``).
+_SCHEMA_MODELS: dict[str, tuple[type, bool]] = {
+    "get_segments": (Segment, True),
+    "get_all_instruments": (Instrument, True),
+    "get_instruments_details": (InstrumentDetail, True),
+    "get_instrument_detail": (InstrumentDetail, False),
+    "get_instruments_by_cfi_ESXXXX": (Instrument, True),
+    "get_instruments_by_segment": (Instrument, True),
+    "get_market_data": (MarketDataSnapshot, False),
+    "get_trades": (Trade, True),
+    "get_active_orders": (Order, True),
+    "get_filled_orders": (Order, True),
+    "get_all_orders": (Order, True),
+    "get_order_status": (Order, False),
+    "get_order_history": (Order, True),
+    "get_order_by_exec_id": (Order, False),
+    "get_positions": (Position, True),
+    "get_detailed_positions": (DetailedPosition, False),
+    "get_account_report": (AccountReport, False),
+}
+
+# Probes sync-only que el reporter de paridad sync<->async NO empareja. Desde
+# quick 261228-ozz (0.5.3) los 3 probes de la Risk API (get_positions,
+# get_detailed_positions, get_account_report) SÍ se emparejan, así que
+# ``probes_paired`` crece en 3; quedan afuera sólo los auxiliares sync-only.
+_PARIDAD_EXCLUDED: frozenset[str] = frozenset({"field_type_map", "schema_snapshot"})
 
 # Token que reemplaza al de venue cuando el hostname NO está en `_VENUE_ALLOWLIST`.
 # Camino INALCANZABLE en producción —el gate D-MATZ-33 de `main()` sale con SKIPPED
@@ -678,6 +715,184 @@ def _schema_path(func_name: str, base_url: str) -> Path:
     return _SCHEMA_DIR / f"{_SCHEMA_FILES[func_name]}.{venue}.json"
 
 
+def _strip_optional_hint(tp: Any) -> Any:
+    """``T`` de ``T | None`` / ``Optional[T]``; cualquier otro hint pasa igual."""
+    if get_origin(tp) in (Union, types.UnionType):
+        args = [a for a in get_args(tp) if a is not type(None)]
+        if len(args) == 1:
+            return args[0]
+    return tp
+
+
+def _collect_open_paths(tp: Any, path: str, out: set[str]) -> None:
+    """Agrega a ``out`` los paths de schema de cada mapa de claves dinámicas bajo ``tp``.
+
+    Mismo vocabulario que ``verification/safemodel_diff.py``: un hint cuyo origin
+    es subclase de :class:`collections.abc.Mapping` es un mapa (``Optional`` se
+    quita primero). Gramática de path = la del schema: ``.campo`` para una clave
+    de dict, ``[]`` para el elemento de una lista, ``{}`` para el valor de un mapa.
+    Los modelos son acíclicos, así que la recursión termina.
+    """
+    tp = _strip_optional_hint(tp)
+    origin = get_origin(tp)
+    base = origin if origin is not None else tp
+    if isinstance(base, type) and issubclass(base, collections.abc.Mapping):
+        out.add(path)
+        args = get_args(tp)
+        if len(args) == 2:
+            _collect_open_paths(args[1], f"{path}{{}}", out)
+        return
+    if base is list:
+        args = get_args(tp)
+        if args:
+            _collect_open_paths(args[0], f"{path}[]", out)
+        return
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        for name, hint in get_type_hints(tp).items():
+            _collect_open_paths(hint, f"{path}.{name}", out)
+
+
+@cache
+def _open_key_paths(func_name: str) -> frozenset[str]:
+    """Paths de schema de ``func_name`` cuyas CLAVES son dinámicas (quick 261228-ozz).
+
+    Se derivan de los type hints del modelo de :data:`_SCHEMA_MODELS` (los campos
+    ``dict[str, ...]``), así que un mapa que un modelo declare en el futuro queda
+    cubierto solo, y los paths coinciden siempre con lo que el cliente ya trata
+    como open-keyed. Raíz ``""`` (o ``"[]"`` si el payload es una lista).
+    """
+    model, is_list = _SCHEMA_MODELS[func_name]
+    out: set[str] = set()
+    _collect_open_paths(list[model] if is_list else model, "", out)  # type: ignore[valid-type]
+    return frozenset(out)
+
+
+def _schema_compatible(
+    expected: Any, actual: Any, open_paths: frozenset[str], path: str = ""
+) -> bool:
+    """Si ``actual`` es compatible con el baseline ``expected`` (quick 261228-ozz).
+
+    Tolera exactamente el ruido que no es drift del cliente:
+
+    (i) **números**: un mismo campo llega ``int`` o ``float`` según el valor
+        (``"int"`` vs ``"float"`` es compatible).
+    (ii) **vacíos y claves dinámicas**: ``"NoneType"`` es compatible con cualquier
+        cosa; ``[]`` con cualquier lista y ``{}`` con cualquier dict (no hay
+        muestra que comparar); en un path de :func:`_open_key_paths` (monedas,
+        tipos de contrato, símbolos) los NOMBRES de clave no se comparan y cada
+        valor actual debe ser compatible con cada valor esperado.
+
+    NO tolera diferencias de conjunto de claves en un dict que no es un mapa
+    abierto: un campo agregado o quitado es drift real. Tampoco ``"str"`` vs
+    ``"int"``, ``"bool"`` vs ``"int"`` ni dict vs lista.
+
+    **Residual que esta función NO cubre, a propósito.** ``schema_of`` muestrea
+    sólo el PRIMER elemento de una lista, así que una clave opcional de los items
+    (p. ej. ``origClOrdId`` o ``secondaryTradeID`` en órdenes) puede cambiar el
+    conjunto de claves entre corridas. Queda visible porque tolerarlo escondería
+    campos genuinamente nuevos.
+    """
+    if expected == actual:
+        return True
+    if expected == "NoneType" or actual == "NoneType":
+        return True
+    if isinstance(expected, str) and isinstance(actual, str):
+        return {expected, actual} == {"int", "float"}
+    if isinstance(expected, list) and isinstance(actual, list):
+        if not expected or not actual:
+            return True
+        return _schema_compatible(expected[0], actual[0], open_paths, f"{path}[]")
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        if not expected or not actual:
+            return True
+        if path in open_paths:
+            child = f"{path}{{}}"
+            return all(
+                _schema_compatible(e, a, open_paths, child)
+                for e in expected.values()
+                for a in actual.values()
+            )
+        if set(expected) != set(actual):
+            return False
+        return all(
+            _schema_compatible(expected[k], actual[k], open_paths, f"{path}.{k}") for k in expected
+        )
+    return False
+
+
+#: Clave única que reemplaza a TODAS las claves de un mapa abierto en un schema
+#: redactado (quick 261228-ozz). Nunca es una clave real del wire.
+_OPEN_KEY_PLACEHOLDER = "<key>"
+
+
+def _merge_schemas(a: Any, b: Any) -> Any:
+    """Une dos schemas de valor en el más informativo, sin depender del orden.
+
+    Reglas, en el mismo vocabulario que :func:`_schema_compatible`: igual -> igual;
+    ``"NoneType"`` cede ante cualquier otro; ``"int"`` + ``"float"`` -> ``"float"``;
+    ``[]`` / ``{}`` ceden ante una lista / dict no vacío; dos listas unen su muestra;
+    dos dicts unen claves (la unión de claves de los valores de un mapa es lo que el
+    modelo puede ver en cualquiera de ellos). Un conflicto real de tipos (``str`` vs
+    ``int``, dict vs lista) se resuelve por el ``json.dumps`` ordenado menor: es
+    determinista, y ese conflicto sigue siendo drift frente a un baseline que tenga
+    el otro tipo. Conmutativa: ``merge(a, b) == merge(b, a)``.
+    """
+    if a == b:
+        return a
+    if a == "NoneType":
+        return b
+    if b == "NoneType":
+        return a
+    if isinstance(a, str) and isinstance(b, str) and {a, b} == {"int", "float"}:
+        return "float"
+    if isinstance(a, list) and isinstance(b, list):
+        if not a:
+            return b
+        if not b:
+            return a
+        return [_merge_schemas(a[0], b[0])]
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {
+            k: (_merge_schemas(a[k], b[k]) if k in a and k in b else (a[k] if k in a else b[k]))
+            for k in sorted(set(a) | set(b))
+        }
+    return min(a, b, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+
+
+def _redact_open_keys(schema: Any, open_paths: frozenset[str], path: str = "") -> Any:
+    """Copia de ``schema`` sin las claves de los mapas abiertos (quick 261228-ozz).
+
+    ``verification/schema.py::schema_of`` guarda las CLAVES de un dict tal cual, así
+    que en un mapa de claves dinámicas (símbolos de las tenencias de la cuenta,
+    tipos de contrato, monedas, plazos) las claves son DATOS de la cuenta, no forma.
+    En cada path de ``open_paths`` (ver :func:`_open_key_paths`) el mapa se colapsa a
+    ``{"<key>": valor}``, donde ``valor`` es la unión (:func:`_merge_schemas`) de los
+    schemas de todos sus valores, ya redactados con el path hijo ``{}`` — así un
+    segundo nivel abierto (``report[contractType][symbol]``) se colapsa también.
+
+    Por qué la UNIÓN y no "el primer valor": la unión no depende del orden ni de qué
+    símbolo traiga ``int`` o ``float`` o ``null`` en una corrida, así que el resultado
+    no oscila entre corridas por esas variantes; y conserva cada campo que aparece en
+    algún valor, que es lo que hace que un campo nuevo dentro del mapa siga siendo
+    drift. Un mapa abierto vacío queda ``{}`` (no hay muestra; se tolera igual que
+    antes). Pura: no muta ``schema``.
+    """
+    if isinstance(schema, dict):
+        if path in open_paths:
+            if not schema:
+                return {}
+            child = f"{path}{{}}"
+            merged: Any = None
+            for key in sorted(schema):
+                value = _redact_open_keys(schema[key], open_paths, child)
+                merged = value if merged is None else _merge_schemas(merged, value)
+            return {_OPEN_KEY_PLACEHOLDER: merged}
+        return {k: _redact_open_keys(v, open_paths, f"{path}.{k}") for k, v in schema.items()}
+    if isinstance(schema, list):
+        return [_redact_open_keys(item, open_paths, f"{path}[]") for item in schema]
+    return schema
+
+
 def _write_or_check_schema(
     func_name: str,
     endpoint_template: str,
@@ -698,9 +913,30 @@ def _write_or_check_schema(
     —ahora además es parte de la clave del nombre, lo que hace el artefacto
     autoconsistente—. La política D-25 no cambia.
 
+    quick 261228-ozz (0.5.3): un schema que no es igual pero sí compatible según
+    :func:`_schema_compatible` (int/float, null/vacío, claves dinámicas) es PASS
+    "sin drift (tolerancia matriz: ...)" y no emite finding. La tolerancia es
+    local a este driver: ``verification/schema.py`` y los demás drivers no cambian.
+
+    **Renovar un baseline.** D-25 nunca sobrescribe. Para renovar uno viejo, el
+    operador borra ``.planning/verification/schemas/matriz-client/<slug>.<venue>.json``
+    antes de una corrida en vivo; la rama write-once lo vuelve a capturar
+    ("escrito ...") y el archivo nuevo se commitea. Ojo: un baseline vacío
+    (``[]`` / ``{}``) o null se tolera contra cualquier cosa, así que un baseline
+    degenerado deja ciega la detección de drift hasta que se renueve.
+
+    **Redacción de claves abiertas (quick 261228-ozz).** El baseline que se escribe y
+    el ``expected`` / ``actual`` de un finding de drift salen de
+    :func:`_redact_open_keys`: ninguna clave de un mapa abierto (símbolos, tipos de
+    contrato, monedas, plazos) llega a disco ni al ledger. La comparación redacta
+    AMBOS lados antes de comparar, así que un baseline viejo sin redactar y uno nuevo
+    redactado se comparan igual contra el schema vivo. Una clave agregada o quitada
+    en un dict que no es mapa abierto sigue siendo drift.
+
     Returns ``(status, detail)`` donde ``status`` es ``"PASS"`` o ``"FINDING"``.
     """
-    actual_schema = schema_of(raw_payload)
+    open_paths = _open_key_paths(func_name)
+    actual_schema = _redact_open_keys(schema_of(raw_payload), open_paths)
     envelope = {
         "endpoint": endpoint_template,
         "client_function": func_name,
@@ -718,15 +954,23 @@ def _write_or_check_schema(
         )
         return ("PASS", f"escrito {file_path.name}")
     committed = json.loads(file_path.read_text(encoding="utf-8"))
-    if committed.get("schema") == actual_schema:
+    # Un baseline anterior a 0.5.3 puede traer claves abiertas sin redactar: se
+    # redacta al leerlo (en memoria; el archivo NO se toca, D-25).
+    expected_schema = _redact_open_keys(committed.get("schema"), open_paths)
+    if expected_schema == actual_schema:
         return ("PASS", f"{file_path.name} sin drift")
+    if _schema_compatible(expected_schema, actual_schema, open_paths):
+        return (
+            "PASS",
+            f"{file_path.name} sin drift (tolerancia matriz: int/float, null/vacío, claves dinámicas)",
+        )
     # HARN-01 / D-01 ENMENDADA: dedupe intra-proceso. La identidad es
     # ``file_path.name`` y NO ``func_name`` porque desde la Phase 39 el baseline
     # se elige por ``(func_name, venue)`` vía ``_schema_path()``: con ``func_name``
     # a secas, dos drifts de venues distintos que casualmente compartieran
     # ``actual_schema`` colapsarían pese a tener ``expected`` distintos — pérdida
     # de censo. El digest cubre el PAR baseline-vs-actual por la misma razón.
-    drift_key = (file_path.name, _drift_digest([committed.get("schema"), actual_schema]))
+    drift_key = (file_path.name, _drift_digest([expected_schema, actual_schema]))
     if drift_key in _seen_drift_keys:
         # No-op con el contrato de ESTE helper: ``tuple[str, str]``. Un ``return``
         # desnudo devolvería ``None`` y el caller hace ``status, detail = ...``.
@@ -742,7 +986,7 @@ def _write_or_check_schema(
         surface="sync",
         status="OPEN",
         title=f"Schema drift en {func_name}",
-        expected=json.dumps(committed.get("schema"), ensure_ascii=False),
+        expected=json.dumps(expected_schema, ensure_ascii=False),
         actual=json.dumps(actual_schema, ensure_ascii=False),
         diff="comparar expected vs actual; NO se sobreescribe baseline (D-25)",
         base_url=base_url,
@@ -2401,9 +2645,9 @@ def probe_schema_snapshot(payloads: dict[str, Any], base_url: str) -> ProbeResul
 # PASS / FINDING / SKIPPED detail string. The async-failure surface is
 # ``surface="async"`` in append_finding (vs ``"sync"`` above).
 #
-# Scope per CONTEXT D-09: REST-only subset. Risk API ``auth_basic`` probes
-# (positions / detailed_positions / account_report) emit a single SKIPPED
-# async stub each — they are Phase 11 CR-08 territory. CFI sanity sweep
+# Scope per CONTEXT D-09: REST surface (no ``ws_*``). Since quick 261228-ozz
+# the Risk API ``auth_basic`` probes (positions / detailed_positions /
+# account_report) are real async invocations spaced by ``_arisk_pause``. CFI sanity sweep
 # (8-loop variant) is mirrored as a single async probe. The 3 error probes
 # (bogus symbol / invalid account / malformed CFI) have async mirrors that
 # exercise the same error-mapping invariants through ``aio``.
@@ -2473,17 +2717,31 @@ async def _ainvoke(
     coro_factory: Callable[[], Any],
     *,
     expected: str = "200 OK + surface-typed payload",
+    skip_on_auth_failure: bool = True,
+    pass_detail: Callable[[Any], str] | None = None,
+    redact: bool = False,
 ) -> ProbeResult:
     """Run a single async probe call and map exceptions to ProbeResult.
 
-    Common skeleton for the 16 REST-only async paridad probes — keeps each
-    individual ``probe_X_async`` short and mirrors the error-mapping flow
-    used by ``_envelope_probe`` on the sync side. ``aclient`` is the single
+    Common skeleton for the async paridad probes — keeps each individual
+    ``probe_X_async`` short and mirrors the error-mapping flow used by
+    ``_envelope_probe`` on the sync side. ``aclient`` is the single
     ``AsyncClient`` threaded from ``_async_main`` (TokenStore-safe: exactly one
     instance shares the 3-way concurrency primitive).
+
+    quick 261228-ozz: the keyword-only knobs default to the previous behaviour.
+    ``skip_on_auth_failure=False`` is for the Risk API probes (HTTP Basic, not
+    the X-Auth-Token, so a failed token login does not block them — WR-04);
+    ``pass_detail`` maps the result to the PASS detail (mirror of the sync
+    ``_envelope_probe``); ``redact=True`` passes the ERROR-MAP ``actual`` text
+    through ``_redact_account`` so the account never reaches a committed finding.
     """
-    if _auth_failed:
+    if skip_on_auth_failure and _auth_failed:
         return ProbeResult(name, "SKIPPED", f"auth failed: {_auth_failure_reason}")
+
+    def _actual(text: str) -> str:
+        return _redact_account(text) if redact else text
+
     base_url = aclient._state.base_url
     try:
         result = await coro_factory()
@@ -2497,7 +2755,7 @@ async def _ainvoke(
             status="OPEN",
             title=f"aio.{name} levantó PrimaryAPIError inesperado",
             expected=expected,
-            actual=f"PrimaryAPIError: {exc}",
+            actual=_actual(f"PrimaryAPIError: {exc}"),
             diff="error upstream o status='ERROR' inesperado",
             base_url=base_url,
         )
@@ -2512,12 +2770,14 @@ async def _ainvoke(
             status="OPEN",
             title=f"aio.{name} levantó {type(exc).__name__} no mapeado",
             expected=expected,
-            actual=f"{type(exc).__name__}: {exc}",
+            actual=_actual(f"{type(exc).__name__}: {exc}"),
             diff="transporte async devolvió excepción no mapeada a PrimaryAPIError",
             base_url=base_url,
         )
         return ProbeResult(name, "FINDING", f"{fid} (OPEN)")
     # PASS detail mirror sync helpers — short summary only (WR-01: no PII).
+    if pass_detail is not None:
+        return ProbeResult(name, "PASS", pass_detail(result))
     if isinstance(result, list):
         return ProbeResult(name, "PASS", f"{len(result)} items")
     return ProbeResult(name, "PASS", "received")
@@ -2859,12 +3119,12 @@ async def probe_get_order_by_exec_id_async(aclient: AsyncClient) -> ProbeResult:
     )
 
 
-# Risk API auth_basic probes (positions / detailed_positions / account_report)
-# — out-of-scope for Phase 10 async paridad per CONTEXT D-09. Each emits a
-# single SKIPPED async stub so the paridad comparator sees a matching
-# SKIPPED entry on the async side (mirror sync SKIPPED-on-no-account, and
-# document that the async surface DOES expose these endpoints but Phase 10
-# scope deliberately defers their live exercise to Phase 11 CR-08).
+# Risk API probes (positions / detailed_positions / account_report), async
+# mirror of sync probes 17-19 since quick 261228-ozz (matriz-client 0.5.3).
+# HTTP Basic: SKIPPED without PRIMARY_ACCOUNT (same text as sync), NOT skipped
+# on a failed token login (WR-04), every call spaced by ``_arisk_pause`` (bbsa
+# 429), read-only, and the details are the sync ones verbatim (no account,
+# names or amounts). ERROR-MAP text is redacted with ``_redact_account``.
 
 
 @probe_context(
@@ -2874,10 +3134,19 @@ async def probe_get_order_by_exec_id_async(aclient: AsyncClient) -> ProbeResult:
     on_decode_error=_shape_probe_result,
 )
 async def probe_get_positions_async(aclient: AsyncClient) -> ProbeResult:
-    return ProbeResult(
-        "get_positions_async",
-        "SKIPPED",
-        "Risk API auth_basic out-of-scope for Phase 10 async paridad (D-09; Phase 11 CR-08)",
+    """Async pair of ``probe_get_positions`` (Risk API, HTTP Basic)."""
+    name = "get_positions_async"
+    if _PRIMARY_ACCOUNT is None:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    account = _PRIMARY_ACCOUNT
+    await _arisk_pause()
+    return await _ainvoke(
+        aclient,
+        name,
+        lambda: aclient.get_positions(account),
+        skip_on_auth_failure=False,
+        pass_detail=lambda p: f"{len(p)} positions",
+        redact=True,
     )
 
 
@@ -2888,10 +3157,20 @@ async def probe_get_positions_async(aclient: AsyncClient) -> ProbeResult:
     on_decode_error=_shape_probe_result,
 )
 async def probe_get_detailed_positions_async(aclient: AsyncClient) -> ProbeResult:
-    return ProbeResult(
-        "get_detailed_positions_async",
-        "SKIPPED",
-        "Risk API auth_basic out-of-scope for Phase 10 async paridad (D-09; Phase 11 CR-08)",
+    """Async pair of ``probe_get_detailed_positions`` (Risk API, HTTP Basic)."""
+    name = "get_detailed_positions_async"
+    if _PRIMARY_ACCOUNT is None:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    account = _PRIMARY_ACCOUNT
+    await _arisk_pause()
+    return await _ainvoke(
+        aclient,
+        name,
+        lambda: aclient.get_detailed_positions(account),
+        skip_on_auth_failure=False,
+        # WR-01: no insertamos accountId completo en detail string.
+        pass_detail=lambda _: "account received",
+        redact=True,
     )
 
 
@@ -2902,10 +3181,20 @@ async def probe_get_detailed_positions_async(aclient: AsyncClient) -> ProbeResul
     on_decode_error=_shape_probe_result,
 )
 async def probe_get_account_report_async(aclient: AsyncClient) -> ProbeResult:
-    return ProbeResult(
-        "get_account_report_async",
-        "SKIPPED",
-        "Risk API auth_basic out-of-scope for Phase 10 async paridad (D-09; Phase 11 CR-08)",
+    """Async pair of ``probe_get_account_report`` (Risk API, HTTP Basic)."""
+    name = "get_account_report_async"
+    if _PRIMARY_ACCOUNT is None:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    account = _PRIMARY_ACCOUNT
+    await _arisk_pause()
+    return await _ainvoke(
+        aclient,
+        name,
+        lambda: aclient.get_account_report(account),
+        skip_on_auth_failure=False,
+        # WR-01: no insertamos accountName real en detail string.
+        pass_detail=lambda _: "accountName received",
+        redact=True,
     )
 
 
@@ -3266,12 +3555,13 @@ async def _async_main() -> list[ProbeResult]:
     """Run all paridad-scope async probes inside a single asyncio.run.
 
     Order matches the sync sweep (probes 1-19) plus the 3 error probes.
-    Returns 24 ProbeResults: 1 login + 16 REST-only read-sweep probes +
-    3 Risk-API-skipped probes + 2 live checks of 0.5.2 (quick 261228-nx0:
-    ``order_reads_typed_async`` and ``get_pesos_async``, the latter through the
-    Risk API with ``_arisk_pause`` spacing) + 3 error probes — 21 are real async
-    invocations against the live surface; the 3 Risk sweep probes are documented
-    SKIPPED stubs (out-of-scope per D-09).
+    Returns 24 ProbeResults: 1 login + 16 REST read-sweep probes + 3 Risk API
+    sweep probes (quick 261228-ozz: ``get_positions_async``,
+    ``get_detailed_positions_async``, ``get_account_report_async``) + 2 live
+    checks of 0.5.2 (quick 261228-nx0: ``order_reads_typed_async`` and
+    ``get_pesos_async``) + 3 error probes. All 24 are real async invocations
+    (SKIPPED only by their own gates, e.g. no ``PRIMARY_ACCOUNT``); every Risk
+    API call is spaced by ``_arisk_pause``. Read-only: no order entry or cancel.
     """
     # CRITICAL (anti-Pitfall 1): construct EXACTLY ONE AsyncClient. matriz's
     # TokenStore is a 3-way concurrency primitive — a second AsyncClient would
@@ -3620,15 +3910,6 @@ def main() -> None:
     # uses bare names like ``get_segments``, async uses ``get_segments_async``).
     sync_outcomes: dict[str, str] = {}
     async_outcomes: dict[str, str] = {}
-    # D-09 exclusions: Risk API auth_basic + sync-only auxiliaries are
-    # out-of-scope for Phase 10 paridad (Phase 11 CR-08 will lift these).
-    _PARIDAD_EXCLUDED: set[str] = {
-        "get_positions",
-        "get_detailed_positions",
-        "get_account_report",
-        "field_type_map",
-        "schema_snapshot",
-    }
     for r in results:
         if r.name.endswith("_async"):
             key = r.name[: -len("_async")]

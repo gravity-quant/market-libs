@@ -176,7 +176,11 @@ from matriz_client import Side, OrderType, TimeInForce, Order, MarketDataSnapsho
 un pedido de cancelación es el `clOrdId` de la orden original (texto); en las demás
 órdenes vale `None`.
 
-Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `DetailedPosition`, `AccountReport`, `DetailedAccountReport`, `AvailableToOperate`, `AvailableToOperateCash`, `CurrencyBalance`, `CurrencyBalanceDetail`, `Pesos`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
+`AccountReport.lastCalculation` y `DetailedPosition.lastCalculation` son `int`: un epoch
+en **milisegundos** (confirmado en vivo el 2026-12-28). Se devuelven crudos, nunca se
+convierten. Para obtener una fecha: `datetime.fromtimestamp(x / 1000, tz=UTC)`.
+
+Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `PositionInstrument`, `DetailedPosition`, `InstrumentPositionReport`, `DetailedPositionItem`, `AccountReport`, `DetailedAccountReport`, `AvailableToOperate`, `AvailableToOperateCash`, `CurrencyBalance`, `CurrencyBalanceDetail`, `Pesos`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
 
 ## Excepciones
 
@@ -204,6 +208,43 @@ uv run mypy packages/matriz-client/src
 ```
 
 ## Changelog
+
+### v0.5.3
+
+**Un cambio incompatible: corrección de tipo declarado de `DetailedPosition.lastCalculation`**
+(`str | None` -> `int | None`). La API lo envía como entero (epoch en milisegundos, 13
+dígitos, en vivo y en `documentation/Primary-API.md:1791`). Con 0.5.2 cada
+`get_detailed_positions` que lo traía registraba una `decode divergence` (`type`,
+`.lastCalculation`, declarado `str`, observado `int`) y, con `strict_decode`, levantaba
+`MatrizDecodeError`. En modo observable el valor ya llegaba como `int` en runtime, así
+que lo único que se rompe es el código que dependía de la anotación `str` (mypy,
+operaciones de texto). Es el mismo tipo de corrección que `Order.accountId` en 0.5.0.
+La documentación del proveedor nunca lo muestra como texto, por eso no se acepta una
+forma string. Es el único cambio incompatible de esta versión.
+
+**Campos opcionales y modelos nuevos** (agregados al final de cada modelo, sin cambiar
+nombre, tipo ni posición de los existentes), observados en vivo contra
+`https://api.bbsa.matrizoms.com.ar` el 2026-12-28:
+
+- `InstrumentDetail` (`get_instruments_details` / `get_instrument_detail`): `securityId`,
+  `securityIdSource`, `settlType`, `underlying`, `securityType`, `symbol` (`str | None`)
+  y `strike` (`float | None`). `securityType` y `symbol` vinieron **siempre `null`** en
+  vivo: su tipo `str` es **supuesto por el nombre**, no observado.
+- `settlType` es **texto** en `InstrumentDetail` y **entero** en `Position.instrument` y
+  `DetailedPositionItem`: cada uno se declara como llega.
+- `Position` (`get_positions`): `instrument` (modelo nuevo `PositionInstrument`, con
+  `symbolReference: str | None` y `settlType: int | None`; cuando falta es un modelo vacío
+  y falsy, nunca `None`) y `originalBuyPrice`, `originalSellPrice`, `originalBuySize`,
+  `originalSellSize` (`float | None`).
+- `InstrumentPositionReport` (`DetailedPosition.report[tipo][símbolo]`):
+  `instrumentMarketValue: float | None` y `detailedPositions: list[DetailedPositionItem]`
+  (modelo nuevo, 25 campos; `settlementDate` es epoch en milisegundos y no se convierte).
+  El `detailedDailyDiff` que muestra la muestra del proveedor no se modela porque no se
+  observó en vivo; si llega se reporta como divergencia `extra` no fatal.
+
+Repo (no forma parte del wheel): `main_matriz.py` compara los snapshots de esquema
+tolerando int/float, null/vacío y mapas de claves dinámicas sin sobrescribir baselines
+(D-25), y ejecuta los probes async de la Risk API.
 
 ### v0.5.2
 

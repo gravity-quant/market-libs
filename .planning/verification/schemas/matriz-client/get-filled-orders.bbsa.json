@@ -1,10 +1,42 @@
 {
   "endpoint": "/rest/order/filleds",
   "client_function": "get_filled_orders",
-  "captured_at": "2026-08-30T02:34:58.399750+00:00",
+  "captured_at": "2026-12-28T21:35:55.577660+00:00",
   "base_url": "https://api.bbsa.matrizoms.com.ar",
   "sample_params": {
     "accountId": "{account_id}"
   },
-  "schema": []
+  "schema": [
+    {
+      "accountId": {
+        "id": "str"
+      },
+      "avgPx": "float",
+      "clOrdId": "str",
+      "cumQty": "int",
+      "displayQty": "int",
+      "execId": "str",
+      "iceberg": "str",
+      "instrumentId": {
+        "marketId": "str",
+        "symbol": "str"
+      },
+      "lastPx": "int",
+      "lastQty": "int",
+      "leavesQty": "int",
+      "numericOrderId": "str",
+      "ordType": "str",
+      "orderId": "str",
+      "orderQty": "int",
+      "originatingUsername": "str",
+      "price": "int",
+      "proprietary": "str",
+      "secondaryTradeID": "str",
+      "side": "str",
+      "status": "str",
+      "text": "str",
+      "timeInForce": "str",
+      "transactTime": "str"
+    }
+  ]
 }

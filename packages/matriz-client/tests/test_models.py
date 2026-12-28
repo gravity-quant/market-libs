@@ -321,22 +321,25 @@ def test_InstrumentPositionReport_is_on_the_exported_surface() -> None:
     assert matriz_client.InstrumentPositionReport is models.InstrumentPositionReport
 
 
-def test_InstrumentPositionReport_declares_only_the_vendor_documented_scalars() -> None:
-    """D-07's MINIMAL disposition, stated executably.
+def test_InstrumentPositionReport_declares_the_live_measured_roster() -> None:
+    """0.5.3 (quick 261228-ozz): the roster measured live on bbsa, stated executably.
 
-    The roster is exactly the three sibling scalars of
-    ``Primary-API.md:1745-1747``. The deferred ``detailedPositions`` array and
-    its ``detailedDailyDiff`` object are NOT modelled — shipping them would
-    present an unobserved model as observed (SC-1).
+    The three sibling scalars of ``Primary-API.md:1745-1747`` plus
+    ``instrumentMarketValue`` and the ``detailedPositions`` list (formerly the
+    D-07-deferred subtree), whose elements are :class:`DetailedPositionItem`.
+    The vendor-only ``detailedDailyDiff`` stays unmodelled.
     """
     names = [f.name for f in dataclasses.fields(models.InstrumentPositionReport)]
     assert names == [
         "instrumentInitialSize",
         "instrumentFilledSize",
         "instrumentCurrentSize",
+        "instrumentMarketValue",
+        "detailedPositions",
     ]
     hints = get_type_hints(models.InstrumentPositionReport)
-    assert all(hints[n] == (float | None) for n in names)
+    assert all(hints[n] == (float | None) for n in names[:4])
+    assert hints["detailedPositions"] == list[models.DetailedPositionItem]
     # F-11: this class sits at depth 2, and
     # ``test_no_mapping_carrying_model_is_ever_a_nested_field_type`` used to walk
     # exactly ONE level of ``__args__``, so a mapping field here was invisible to

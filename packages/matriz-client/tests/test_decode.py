@@ -1198,14 +1198,13 @@ def test_convert_shim_inherits_the_element_routing(caplog: pytest.LogCaptureFixt
 # Risk mapping — ``DetailedPosition.report`` at TWO levels (Phase 37, D-07)
 # ---------------------------------------------------------------------------
 
-# PROVENANCE: **vendor-documented, UNMEASURED** — D-04a's third class, NOT a
-# live capture. Every value below is transcribed from
+# PROVENANCE: the VALUES below are transcribed from the vendor sample
 # ``packages/matriz-client/documentation/Primary-API.md:1701-1791`` (the
 # ``GET /rest/risk/detailedPosition/REM7374`` sample), trimmed to the first of
-# its two symbols. No capture of either Risk endpoint exists anywhere in this
-# repo and none can be produced: ``main_matriz.py`` asserts the remarkets
-# hostname (D-MATZ-33 / ``LIVE-MATZ-33``) and that assert is not bypassed.
-# Real verification is deferred to Phase 39 / ``LIVE-NOBJ-01``.
+# its two symbols. The ROSTER they exercise was measured live on bbsa in 0.5.3
+# (quick 261228-ozz): ``detailedPositions`` is now modelled as
+# ``DetailedPositionItem``; only the vendor-only ``detailedDailyDiff`` (never
+# observed live) remains unmodelled. Live-shape tests: ``test_live_shapes_0_5_3.py``.
 #
 # The body is ENVELOPED under ``detailedPosition`` in the doc; these fixtures
 # drive ``DetailedPosition.from_api`` directly, i.e. the already-unwrapped
@@ -1214,10 +1213,10 @@ def test_convert_shim_inherits_the_element_routing(caplog: pytest.LogCaptureFixt
 # rather than reaching the model at all.
 _VENDOR_REPORT_SYMBOL = "SOJ.ROS/MAY23 380 C"
 
-#: The deferred subtree (``Primary-API.md:1710-1744``): a ~21-field array
-#: element carrying an 8-field ``detailedDailyDiff``. D-07 defers BOTH until a
-#: real capture exists; they must arrive as ``extra`` divergences, not as an
-#: invented model.
+#: The ``detailedPositions`` subtree (``Primary-API.md:1710-1744``). Since
+#: 0.5.3 the array element decodes to ``DetailedPositionItem`` (live-measured);
+#: the vendor-only ``detailedDailyDiff`` inside it was never observed live and
+#: must arrive as the single non-fatal ``extra`` divergence, not an invented model.
 _VENDOR_REPORT_LEAF: dict[str, Any] = {
     "detailedPositions": [
         {
@@ -1238,11 +1237,10 @@ _VENDOR_DETAILED_POSITION: dict[str, Any] = {
     "totalDailyDiffPlain": -184777,
     "totalMarketValue": 60240,
     "report": {"FUTURE_OPTION_CALL": {_VENDOR_REPORT_SYMBOL: _VENDOR_REPORT_LEAF}},
-    # ``lastCalculation`` (``:1791``) is DELIBERATELY omitted. The wire carries
-    # an epoch ``int`` while the field is annotated ``str | None`` — a
-    # pre-existing mismatch inherited from 37-01's follow-ups and explicitly out
-    # of scope here. Including it would add an unrelated ``type`` divergence
-    # that makes the strict-mode assertions below fail for the wrong reason.
+    # ``lastCalculation`` (``:1791``) is an epoch-ms ``int``. It used to be
+    # omitted here because 0.5.2 declared it ``str``; since 0.5.3 it is declared
+    # ``int | None`` and decodes silently, so it is included.
+    "lastCalculation": 1669996836647,
 }
 
 # How the two open-key levels of ``report`` appear in a ``field_path``.
@@ -1279,21 +1277,37 @@ def test_detailed_position_report_decodes_the_vendor_sample_at_depth_two() -> No
     assert leaf.instrumentCurrentSize == -2.0
 
 
-def test_report_deferred_detailedPositions_is_one_non_fatal_extra(
+def test_report_detailedPositions_decodes_and_detailedDailyDiff_is_one_non_fatal_extra(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """D-07 / T-37-12: the deferred subtree is REPORTED, never silently dropped."""
+    """0.5.3: ``detailedPositions`` decodes to models; the vendor-only subtree is REPORTED.
+
+    Inverted from Phase 37's D-07 lock: ``detailedPositions`` was measured live
+    (quick 261228-ozz) and is modelled as ``DetailedPositionItem``. The
+    ``detailedDailyDiff`` object inside each element was never observed live, so
+    it is the single non-fatal ``extra`` (T-37-12), even under strict mode.
+    """
     _decode.STRICT_DECODE.set(True)
     _decode.DECODE_SCOPE.set(_decode.DecodeScope())
     with caplog.at_level(logging.DEBUG, logger="matriz_client"):
         obj = models.DetailedPosition.from_api(_VENDOR_DETAILED_POSITION)
 
     leaf = obj.report["FUTURE_OPTION_CALL"][_VENDOR_REPORT_SYMBOL]
-    assert not hasattr(leaf, "detailedPositions")
-    extras = [r for r in _divergences(caplog) if r.divergence == "extra"]  # type: ignore[attr-defined]
-    assert len(extras) == 1
-    assert extras[0].model == "InstrumentPositionReport"  # type: ignore[attr-defined]
-    assert extras[0].field_path == f".report{_REPORT_OPEN_KEYS}.detailedPositions"  # type: ignore[attr-defined]
+    assert len(leaf.detailedPositions) == 1
+    item = leaf.detailedPositions[0]
+    assert isinstance(item, models.DetailedPositionItem)
+    assert item.symbolReference == _VENDOR_REPORT_SYMBOL
+    assert item.totalCurrentSize == -2.0
+    assert obj.lastCalculation == 1669996836647
+    divergences = _divergences(caplog)
+    assert len(divergences) == 1
+    extra = divergences[0]
+    assert extra.divergence == "extra"  # type: ignore[attr-defined]
+    assert extra.model == "DetailedPositionItem"  # type: ignore[attr-defined]
+    assert (
+        extra.field_path  # type: ignore[attr-defined]
+        == f".report{_REPORT_OPEN_KEYS}.detailedPositions[].detailedDailyDiff"
+    )
 
 
 def test_report_divergence_path_marks_both_open_key_levels(
@@ -1320,10 +1334,11 @@ def test_an_n_key_mapping_emits_o1_records_not_on(
 
     The review measured 1000 records for a 500-symbol ``report`` carrying two
     identically-diverging facts per leaf, where the equivalent ``list[Model]``
-    shape produces 2. ``test_report_deferred_detailedPositions_is_one_non_fatal_
-    extra`` proves the ``detailedPositions`` extra fires for EVERY leaf, so this
-    was live: every real ``get_detailed_positions`` call flooded the package
-    logger in proportion to the account's position count.
+    shape produces 2. Back then the (then unmodelled) ``detailedPositions``
+    extra fired for EVERY leaf, so this was live: every real
+    ``get_detailed_positions`` call flooded the package logger in proportion to
+    the account's position count. Since 0.5.3 ``detailedPositions`` is declared,
+    so the fixture uses an undeclared synthetic key (``vendorNew``) instead.
 
     Two sizes are decoded rather than one absolute bound asserted, so the test
     fails on a REGRESSION TO O(N) rather than on a change in how many distinct
@@ -1336,8 +1351,7 @@ def test_an_n_key_mapping_emits_o1_records_not_on(
         payload = {
             "report": {
                 "FUTURE_OPTION_CALL": {
-                    f"SYM{i}": {"detailedPositions": [], "instrumentFilledSize": "x"}
-                    for i in range(n)
+                    f"SYM{i}": {"vendorNew": 1, "instrumentFilledSize": "x"} for i in range(n)
                 }
             }
         }
@@ -1350,7 +1364,7 @@ def test_an_n_key_mapping_emits_o1_records_not_on(
         "open-keyed mapping is an unbounded axis and must collapse under lock 5 "
         "exactly as a list does."
     )
-    # Two facts about the leaf: the deferred `detailedPositions` extra and the
+    # Two facts about the leaf: the undeclared `vendorNew` extra and the
     # non-numeric `instrumentFilledSize`. Both are true of the FIELD, so both
     # are reported once regardless of how many symbols carry them.
     assert counts[0] == 2

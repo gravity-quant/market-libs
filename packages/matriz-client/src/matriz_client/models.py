@@ -64,6 +64,7 @@ __all__ = [
     "CurrencyBalanceDetail",
     "DetailedAccountReport",
     "DetailedPosition",
+    "DetailedPositionItem",
     "ExecutionReportFrame",
     "Instrument",
     "InstrumentDetail",
@@ -78,6 +79,7 @@ __all__ = [
     "OrderReport",
     "Pesos",
     "Position",
+    "PositionInstrument",
     "PrimaryWsMessage",
     "Segment",
     "TickPriceRange",
@@ -822,6 +824,13 @@ class InstrumentDetail(_SafeModel):
 
     The Primary API omits many fields depending on segment/CFI; safe defaults
     keep attribute access non-throwing.
+
+    0.5.3 (quick 261228-ozz): the last seven fields (``securityId`` ..
+    ``symbol``) were observed live on bbsa in all 13,665 instruments returned by
+    ``/rest/instruments/details``. ``settlType`` is TEXT here, while in
+    :class:`PositionInstrument` / :class:`DetailedPositionItem` it is an ``int``:
+    each is declared as it arrives. ``securityType`` and ``symbol`` were ALWAYS
+    ``null`` live, so their ``str`` type is ASSUMED from the name, not observed.
     """
 
     instrumentId: InstrumentId = field(default_factory=InstrumentId.empty)
@@ -848,6 +857,19 @@ class InstrumentDetail(_SafeModel):
     # keys are contiguous or ordered, and flattening to a list would assert a
     # sequence property no evidence supports.
     tickPriceRanges: dict[str, TickPriceRange] = field(default_factory=dict)
+    # 0.5.3 (quick 261228-ozz): observed live on bbsa in all 13,665 instruments
+    # (each produced an ``extra`` decode divergence with 0.5.2), appended at the
+    # END so the existing positional order is preserved. ``settlType`` is TEXT
+    # here (it is an ``int`` inside ``Position.instrument``): declared as it
+    # arrives. ``securityType`` and ``symbol`` were ALWAYS ``null`` live, so their
+    # ``str`` type is ASSUMED from the name.
+    securityId: str | None = None
+    securityIdSource: str | None = None
+    settlType: str | None = None
+    strike: float | None = None
+    underlying: str | None = None
+    securityType: str | None = None
+    symbol: str | None = None
 
 
 # ----------------------------------------------------------------------
@@ -1042,8 +1064,31 @@ class Trade(_SafeModel):
 
 
 @dataclass(frozen=True)
+class PositionInstrument(_SafeModel):
+    """``instrument`` object of a :class:`Position` (§9.1).
+
+    Added in 0.5.3 (quick 261228-ozz) from the live bbsa
+    ``/rest/risk/position/getPositions`` shape (2026-12-28, an account with 73
+    positions): ``{"settlType": int, "symbolReference": str}``. ``settlType`` is
+    an ``int`` here, while in :class:`InstrumentDetail` it is TEXT: each is
+    declared as it arrives on its own endpoint.
+    """
+
+    symbolReference: str | None = None
+    settlType: int | None = None
+
+
+@dataclass(frozen=True)
 class Position(_SafeModel):
-    """Aggregated position per symbol for an account (§9.1)."""
+    """Aggregated position per symbol for an account (§9.1).
+
+    0.5.3 (quick 261228-ozz): ``instrument`` and the four ``original*`` fields
+    were observed live on bbsa and are appended at the END. ``instrument`` is a
+    non-optional Null Object: when absent it answers the empty, falsy
+    :class:`PositionInstrument`, never ``None`` (the surface gate forbids
+    ``Model | None``). ``originalBuySize`` arrives as ``int`` or ``float``
+    depending on the value; the ``float`` declaration widens ``int`` silently.
+    """
 
     symbol: str | None = None
     buySize: float | None = None
@@ -1053,40 +1098,84 @@ class Position(_SafeModel):
     totalDailyDiff: float | None = None
     totalDiff: float | None = None
     tradingSymbol: str | None = None
+    # 0.5.3 (quick 261228-ozz): observed live on bbsa, appended at the END.
+    instrument: PositionInstrument = field(default_factory=PositionInstrument.empty)
+    originalBuyPrice: float | None = None
+    originalSellPrice: float | None = None
+    originalBuySize: float | None = None
+    originalSellSize: float | None = None
+
+
+@dataclass(frozen=True)
+class DetailedPositionItem(_SafeModel):
+    """One element of :attr:`InstrumentPositionReport.detailedPositions` (§9.2).
+
+    Added in 0.5.3 (quick 261228-ozz). **Provenance: LIVE-MEASURED** on bbsa
+    (``/rest/risk/detailedPosition``, 2026-12-28, an account with 73 positions;
+    in every entry the list carried exactly one element with these 25 fields),
+    corroborated by ``documentation/Primary-API.md:1710-1744``.
+
+    Sizes, prices and amounts are declared ``float | None``: several arrive as
+    ``int`` or ``float`` depending on the value, and the walker widens ``int``
+    to ``float`` silently. ``settlType`` and ``settlementDate`` are ``int``
+    (``settlementDate`` looks like epoch MILLISECONDS and is NOT converted).
+    ``currency`` is plain ``str``: live values such as ``"USD G"`` are not
+    guaranteed to fit the ``Currency`` Literal.
+
+    ``detailedDailyDiff`` (vendor sample ``Primary-API.md:1733-1742``) was NOT
+    observed in any of the 73 live elements and stays unmodelled: if it arrives
+    it is reported as a non-fatal ``extra`` divergence.
+    """
+
+    symbolReference: str | None = None
+    settlType: int | None = None
+    settlementDate: int | None = None
+    contractType: str | None = None
+    priceConversionFactor: float | None = None
+    contractSize: float | None = None
+    marketPrice: float | None = None
+    currency: str | None = None
+    exchangeRate: float | None = None
+    contractMultiplier: float | None = None
+    totalInitialSize: float | None = None
+    buyInitialSize: float | None = None
+    sellInitialSize: float | None = None
+    buyInitialPrice: float | None = None
+    sellInitialPrice: float | None = None
+    totalFilledSize: float | None = None
+    buyFilledSize: float | None = None
+    sellFilledSize: float | None = None
+    buyFilledPrice: float | None = None
+    sellFilledPrice: float | None = None
+    totalCurrentSize: float | None = None
+    buyCurrentSize: float | None = None
+    sellCurrentSize: float | None = None
+    marketValue: float | None = None
+    tradingSymbol: str | None = None
 
 
 @dataclass(frozen=True)
 class InstrumentPositionReport(_SafeModel):
     """One ``report[contractType][symbol]`` entry of :class:`DetailedPosition` (§9.2).
 
-    **Provenance: vendor-documented, UNMEASURED (D-04a's third class).** The
-    field set is transcribed from ``documentation/Primary-API.md:1745-1747``
-    (repeated identically at ``:1785-1787``) inside the
-    ``GET /rest/risk/detailedPosition/REM7374`` sample at ``:1701-1791``. This
-    is **not** a capture and must never be cited as one: *no live observation of
-    this payload exists anywhere in this repo*, and none can be produced while
-    ``LIVE-MATZ-33`` stands — ``main_matriz.py`` asserts the remarkets hostname
-    (D-MATZ-33) and that assert is not bypassed. Nobody has seen this shape on
-    the wire. Real verification is deferred to Phase 39 / ``LIVE-NOBJ-01``,
-    which is where this roster gets confirmed or corrected.
+    **Provenance: LIVE-MEASURED** (0.5.3, quick 261228-ozz). The roster was
+    measured on bbsa (``/rest/risk/detailedPosition``, 2026-12-28, an account
+    with 73 positions): ``instrumentCurrentSize``, ``instrumentFilledSize``,
+    ``instrumentInitialSize``, ``instrumentMarketValue`` and
+    ``detailedPositions``. It is no longer "vendor-documented, UNMEASURED": the
+    three original sizes were transcribed in Phase 37 from
+    ``documentation/Primary-API.md:1745-1747`` and the live run confirmed them.
 
-    Contrast with :class:`TickPriceRange` one screen up, whose provenance class
-    is ``baseline``: that one cites a committed live capture with a date and an
-    environment. The distinction is deliberate and load-bearing (SC-1).
+    **``detailedPositions`` is modelled now.** It was the subtree D-07 deferred
+    while nobody had seen it on the wire; the live measurement gives its element
+    shape, modelled as :class:`DetailedPositionItem` (25 fields). The
+    ``detailedDailyDiff`` object the vendor sample shows inside each element
+    (``:1733-1742``) was not observed live and stays unmodelled.
 
-    **The deferred subtree, named so it stays discoverable.** The sample's entry
-    also carries a ``detailedPositions`` array (``:1710-1744``, ~21 fields per
-    element) whose elements each carry a ``detailedDailyDiff`` object
-    (``:1733-1742``, 8 fields). D-07 defers **both** rather than modelling a
-    two-deep tree nobody has measured; shipping them would present an invented
-    model as observed. Destination: Phase 39 / ``LIVE-NOBJ-01``.
-
-    **The cost of the closed roster, disclosed (T-37-12).** ``report`` used to be
-    a ``dict[str, Any]`` passthrough where every key the vendor sent was
-    readable. It is a closed dataclass now, so ``detailedPositions`` — and any
-    key the vendor adds later — is DISCARDED: its value never reaches the
-    caller. Detection is not silent, and it now runs on BOTH the mechanisms this
-    repo has:
+    **The cost of the closed roster, disclosed (T-37-12).** This is a closed
+    dataclass, so any key the vendor adds later is DISCARDED: its value never
+    reaches the caller. Detection is not silent, and it runs on BOTH the
+    mechanisms this repo has:
 
     - the decoder emits a non-fatal ``extra`` divergence for each dropped key
       (reported, never raised, not even under ``strict_decode``), on the
@@ -1095,36 +1184,40 @@ class InstrumentPositionReport(_SafeModel):
       through ``verification/safemodel_diff.py`` and files a ``SHAPE`` finding in
       the append-only ``.planning/verification/matriz-client-findings.md``.
 
-    The second half was NOT wired when this class shipped, and the sentence here
-    used to promise it anyway: the differ had no mapping branch, so every model
-    behind a mapping — all three this phase introduced — was structurally
-    invisible to it. The Phase 37 code review measured that (WR-06) and added the
-    branch, which is what makes the loop below real rather than aspirational.
-    Widening the roster is the right answer once a live run MEASURES one of those
-    keys.
+    Widening the roster is the right answer once a live run MEASURES a new key.
 
-    Every field is a nullable scalar and **no field is a mapping** — F-11
-    measured that ``test_no_mapping_carrying_model_is_ever_a_nested_field_type``
-    walks a single level of ``__args__``, so a mapping declared on a model
-    nested at depth 2 (which this class is) would be invisible to that guard.
-    Keeping the model mapping-free is the phase's answer; deepening the guard is
-    option (b) and is not in scope.
+    **No field is a mapping** (a list is not a mapping) — F-11 measured that
+    ``test_no_mapping_carrying_model_is_ever_a_nested_field_type`` walks a
+    single level of ``__args__``, so a mapping declared on a model nested at
+    depth 2 (which this class is) would be invisible to that guard. Keeping the
+    model, and :class:`DetailedPositionItem`, mapping-free is the answer.
 
-    The wire carries ``int`` for all three sizes; they are declared
-    ``float | None`` because ``_decode.walk_field``'s ``float`` arm widens
-    ``int`` BEFORE consulting ``scalar_passthrough``, so the widening is silent
-    and fabricates no divergence — same reasoning as ``TickPriceRange``'s
-    ``lowerLimit``. Do not "fix" them to ``int``.
+    The wire carries ``int`` or ``float`` for the sizes and the market value
+    depending on the value; they are declared ``float | None`` because
+    ``_decode.walk_field``'s ``float`` arm widens ``int`` BEFORE consulting
+    ``scalar_passthrough``, so the widening is silent and fabricates no
+    divergence — same reasoning as ``TickPriceRange``'s ``lowerLimit``. Do not
+    "fix" them to ``int``.
     """
 
     instrumentInitialSize: float | None = None
     instrumentFilledSize: float | None = None
     instrumentCurrentSize: float | None = None
+    # 0.5.3 (quick 261228-ozz): observed live on bbsa, appended at the END.
+    instrumentMarketValue: float | None = None
+    detailedPositions: list[DetailedPositionItem] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class DetailedPosition(_SafeModel):
-    """Detailed position aggregated per account (§9.2)."""
+    """Detailed position aggregated per account (§9.2).
+
+    ``lastCalculation`` is an epoch in MILLISECONDS (confirmed live on bbsa,
+    2026-12-28: a 13-digit ``int``; the vendor sample at ``Primary-API.md:1791``
+    is a number too). It is returned RAW and never converted. Declared
+    ``int | None`` since 0.5.3; 0.5.2 declared ``str`` and every live payload
+    produced a ``type`` divergence (fatal under ``strict_decode``).
+    """
 
     account: str | None = None
     totalDailyDiffPlain: float | None = None
@@ -1142,7 +1235,11 @@ class DetailedPosition(_SafeModel):
     # ``AccountReport`` has no ``report`` field and never did — the field is
     # ``DetailedPosition.report``, right here.
     report: dict[str, dict[str, InstrumentPositionReport]] = field(default_factory=dict)
-    lastCalculation: str | None = None
+    # Epoch MILLISECONDS (live ``int``, 13 digits; vendor ``:1791`` is a number).
+    # RAW value, NOT converted. 0.5.3 (quick 261228-ozz) corrected the declared
+    # type from ``str`` to ``int``: with 0.5.2 the live ``int`` produced a
+    # ``type`` divergence, fatal under ``strict_decode``.
+    lastCalculation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1279,10 +1376,10 @@ class AccountReport(_SafeModel):
     # 0.5.0 (quick 261228-lg1): fields observed live against bbsa with 0.4.0
     # (also at ``Primary-API.md:1891-1893``), appended at the END.
     hasError: bool | None = None
-    # RAW value, deliberately NOT converted. The Primary API documentation never
-    # states its unit; the 13-digit samples (``1669996836647`` at
-    # ``Primary-API.md:1893``) are consistent with epoch MILLISECONDS
-    # (2022-12-02), but that is an inference, not a documented contract.
+    # RAW value, deliberately NOT converted. Epoch MILLISECONDS: the Primary API
+    # documentation never states its unit (13-digit sample ``1669996836647`` at
+    # ``Primary-API.md:1893``), but it is CONFIRMED by live observation on bbsa
+    # (0.5.3, quick 261228-ozz: 2026-12-28 values decode to that date).
     lastCalculation: int | None = None
     uncoveredMarginA3: float | None = None
 
