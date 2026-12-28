@@ -8,6 +8,10 @@ Two driver changes, both offline here:
   dynamic-key maps the models declare (``_open_key_paths``). A key added to or
   removed from a normal dict is still drift, and D-25 still holds: a baseline is
   never overwritten.
+- **Open-key redaction.** Baselines and drift findings are built from
+  ``_redact_open_keys``: every dynamic-key map (symbols held, contract types,
+  currencies, terms) collapses to one ``"<key>"`` entry, so no account holding
+  reaches disk or the ledger; old un-redacted baselines are redacted on read.
 - **Async Risk API probes.** ``get_positions_async``,
   ``get_detailed_positions_async`` and ``get_account_report_async`` call
   ``aio`` for real, spaced by ``_arisk_pause``, SKIPPED without
@@ -314,6 +318,176 @@ def test_missing_baseline_is_written_once(findings: list[dict[str, Any]]) -> Non
     assert (status, detail) == ("PASS", f"escrito {path.name}")
     assert path.exists()
     assert findings == []
+
+
+# ----------------------------------------------------------------------
+# Open-key redaction (quick 261228-ozz follow-up)
+# ----------------------------------------------------------------------
+
+_SECRET_KEYS = (
+    "TEST - HOLD - A",
+    "TEST - HOLD - B",
+    "TEST_CTYPE_X",
+    "TEST_CTYPE_Y",
+    "XCUR",
+    "YCUR",
+)
+
+
+def _holdings_payload(*, extra_leaf: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Detailed-positions-like payload whose open keys are all synthetic secrets."""
+    leaf_int = {
+        "detailedPositions": [{"settlType": 2, "currency": "XCUR", "marketValue": 1}],
+        "instrumentCurrentSize": 3,
+        "instrumentMarketValue": None,
+        **(extra_leaf or {}),
+    }
+    leaf_float = {
+        "detailedPositions": [],
+        "instrumentCurrentSize": 3.5,
+        "instrumentMarketValue": 2.5,
+        **(extra_leaf or {}),
+    }
+    return {
+        "account": _ACCOUNT,
+        "lastCalculation": 4102444800000,
+        "report": {
+            "TEST_CTYPE_X": {"TEST - HOLD - A": leaf_int},
+            "TEST_CTYPE_Y": {"TEST - HOLD - B": leaf_float},
+        },
+    }
+
+
+def _assert_no_secret_keys(text: str) -> None:
+    for key in _SECRET_KEYS[:4]:
+        assert key not in text, f"open key {key!r} leaked in {text[:200]!r}"
+
+
+def test_redaction_collapses_both_open_levels_of_report() -> None:
+    open_paths = main_matriz._open_key_paths("get_detailed_positions")
+    redacted = main_matriz._redact_open_keys(main_matriz.schema_of(_holdings_payload()), open_paths)
+    assert set(redacted["report"]) == {"<key>"}
+    assert set(redacted["report"]["<key>"]) == {"<key>"}
+    leaf = redacted["report"]["<key>"]["<key>"]
+    # Union of the values: int/float -> float, null yields to float, [] yields to a sample.
+    assert leaf["instrumentCurrentSize"] == "float"
+    assert leaf["instrumentMarketValue"] == "float"
+    assert leaf["detailedPositions"] == [
+        {"currency": "str", "marketValue": "int", "settlType": "int"}
+    ]
+    _assert_no_secret_keys(json.dumps(redacted))
+
+
+def test_redaction_is_order_independent_and_pure() -> None:
+    open_paths = main_matriz._open_key_paths("get_detailed_positions")
+    schema = main_matriz.schema_of(_holdings_payload())
+    before = json.dumps(schema, sort_keys=True)
+    swapped = {**schema, "report": dict(reversed(list(schema["report"].items())))}
+    assert main_matriz._redact_open_keys(schema, open_paths) == main_matriz._redact_open_keys(
+        swapped, open_paths
+    )
+    assert json.dumps(schema, sort_keys=True) == before
+
+
+def test_redaction_collapses_account_report_term_and_currency_keys() -> None:
+    open_paths = main_matriz._open_key_paths("get_account_report")
+    detail = {"available": 1.0, "consumed": 0}
+    payload = {
+        "accountName": _ACCOUNT,
+        "detailedAccountReports": {
+            "0": {
+                "availableToOperate": {"cash": {"detailedCash": {"XCUR": 1.0, "YCUR": 2}}},
+                "currencyBalance": {"detailedCurrencyBalance": {"XCUR": detail, "YCUR": detail}},
+            },
+            "1": {"currencyBalance": {"detailedCurrencyBalance": {}}},
+        },
+    }
+    redacted = main_matriz._redact_open_keys(main_matriz.schema_of(payload), open_paths)
+    terms = redacted["detailedAccountReports"]
+    assert set(terms) == {"<key>"}
+    assert terms["<key>"]["availableToOperate"]["cash"]["detailedCash"] == {"<key>": "float"}
+    balance = terms["<key>"]["currencyBalance"]["detailedCurrencyBalance"]
+    assert balance == {"<key>": {"available": "float", "consumed": "int"}}
+    text = json.dumps(redacted)
+    for key in ("XCUR", "YCUR", '"0"', '"1"'):
+        assert key not in text
+
+
+def test_redaction_leaves_endpoints_without_open_maps_unchanged() -> None:
+    schema = main_matriz.schema_of([{"symbol": "TEST - SYM", "buySize": 1.0}])
+    assert (
+        main_matriz._redact_open_keys(schema, main_matriz._open_key_paths("get_positions"))
+        == schema
+    )
+
+
+@pytest.mark.usefixtures("schema_dir")
+def test_written_baseline_has_no_open_keys(findings: list[dict[str, Any]]) -> None:
+    status, _ = _call(_holdings_payload())
+    assert status == "PASS"
+    path = main_matriz._schema_path("get_detailed_positions", _BBSA)
+    text = path.read_text(encoding="utf-8")
+    _assert_no_secret_keys(text)
+    assert '"<key>"' in text
+    assert findings == []
+
+
+@pytest.mark.usefixtures("schema_dir")
+def test_drift_finding_texts_have_no_open_keys(findings: list[dict[str, Any]]) -> None:
+    # Un-redacted OLD baseline (pre-0.5.3 format) carrying the secret keys.
+    path = _write_baseline("get_detailed_positions", main_matriz.schema_of(_holdings_payload()))
+    before = path.read_bytes()
+    status, _ = _call(_holdings_payload(extra_leaf={"vendorNew": 1}))
+    assert status == "FINDING"
+    assert len(findings) == 1
+    for text in _finding_texts(findings):
+        _assert_no_secret_keys(text)
+        assert _ACCOUNT not in text
+    assert "vendorNew" in findings[0]["actual"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.usefixtures("schema_dir")
+def test_unredacted_old_baseline_vs_live_is_not_false_drift(
+    findings: list[dict[str, Any]],
+) -> None:
+    path = _write_baseline("get_detailed_positions", main_matriz.schema_of(_holdings_payload()))
+    before = path.read_bytes()
+    live = _holdings_payload()
+    live["report"]["TEST_CTYPE_Z"] = {
+        "TEST - HOLD - C": live["report"]["TEST_CTYPE_X"]["TEST - HOLD - A"]
+    }
+    status, detail = _call(live)
+    assert status == "PASS"
+    assert not detail.startswith("escrito")
+    assert findings == []
+    assert path.read_bytes() == before
+
+
+@pytest.mark.usefixtures("schema_dir")
+def test_redacted_baseline_vs_live_round_trips(findings: list[dict[str, Any]]) -> None:
+    assert _call(_holdings_payload())[1].startswith("escrito")
+    path = main_matriz._schema_path("get_detailed_positions", _BBSA)
+    before = path.read_bytes()
+    status, detail = _call(_holdings_payload())
+    assert (status, detail) == ("PASS", f"{path.name} sin drift")
+    status, _ = _call(_holdings_payload(extra_leaf={"vendorNew": 1}))
+    assert status == "FINDING"
+    assert len(findings) == 1
+    assert path.read_bytes() == before
+
+
+@pytest.mark.usefixtures("schema_dir")
+def test_non_open_dict_key_change_is_still_drift(findings: list[dict[str, Any]]) -> None:
+    assert _call(_holdings_payload())[1].startswith("escrito")
+    path = main_matriz._schema_path("get_detailed_positions", _BBSA)
+    before = path.read_bytes()
+    live = _holdings_payload()
+    del live["lastCalculation"]
+    status, _ = _call(live)
+    assert status == "FINDING"
+    assert findings[0]["title"] == "Schema drift en get_detailed_positions"
+    assert path.read_bytes() == before
 
 
 # ----------------------------------------------------------------------

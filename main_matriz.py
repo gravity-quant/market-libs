@@ -820,6 +820,79 @@ def _schema_compatible(
     return False
 
 
+#: Clave única que reemplaza a TODAS las claves de un mapa abierto en un schema
+#: redactado (quick 261228-ozz). Nunca es una clave real del wire.
+_OPEN_KEY_PLACEHOLDER = "<key>"
+
+
+def _merge_schemas(a: Any, b: Any) -> Any:
+    """Une dos schemas de valor en el más informativo, sin depender del orden.
+
+    Reglas, en el mismo vocabulario que :func:`_schema_compatible`: igual -> igual;
+    ``"NoneType"`` cede ante cualquier otro; ``"int"`` + ``"float"`` -> ``"float"``;
+    ``[]`` / ``{}`` ceden ante una lista / dict no vacío; dos listas unen su muestra;
+    dos dicts unen claves (la unión de claves de los valores de un mapa es lo que el
+    modelo puede ver en cualquiera de ellos). Un conflicto real de tipos (``str`` vs
+    ``int``, dict vs lista) se resuelve por el ``json.dumps`` ordenado menor: es
+    determinista, y ese conflicto sigue siendo drift frente a un baseline que tenga
+    el otro tipo. Conmutativa: ``merge(a, b) == merge(b, a)``.
+    """
+    if a == b:
+        return a
+    if a == "NoneType":
+        return b
+    if b == "NoneType":
+        return a
+    if isinstance(a, str) and isinstance(b, str) and {a, b} == {"int", "float"}:
+        return "float"
+    if isinstance(a, list) and isinstance(b, list):
+        if not a:
+            return b
+        if not b:
+            return a
+        return [_merge_schemas(a[0], b[0])]
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {
+            k: (_merge_schemas(a[k], b[k]) if k in a and k in b else (a[k] if k in a else b[k]))
+            for k in sorted(set(a) | set(b))
+        }
+    return min(a, b, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+
+
+def _redact_open_keys(schema: Any, open_paths: frozenset[str], path: str = "") -> Any:
+    """Copia de ``schema`` sin las claves de los mapas abiertos (quick 261228-ozz).
+
+    ``verification/schema.py::schema_of`` guarda las CLAVES de un dict tal cual, así
+    que en un mapa de claves dinámicas (símbolos de las tenencias de la cuenta,
+    tipos de contrato, monedas, plazos) las claves son DATOS de la cuenta, no forma.
+    En cada path de ``open_paths`` (ver :func:`_open_key_paths`) el mapa se colapsa a
+    ``{"<key>": valor}``, donde ``valor`` es la unión (:func:`_merge_schemas`) de los
+    schemas de todos sus valores, ya redactados con el path hijo ``{}`` — así un
+    segundo nivel abierto (``report[contractType][symbol]``) se colapsa también.
+
+    Por qué la UNIÓN y no "el primer valor": la unión no depende del orden ni de qué
+    símbolo traiga ``int`` o ``float`` o ``null`` en una corrida, así que el resultado
+    no oscila entre corridas por esas variantes; y conserva cada campo que aparece en
+    algún valor, que es lo que hace que un campo nuevo dentro del mapa siga siendo
+    drift. Un mapa abierto vacío queda ``{}`` (no hay muestra; se tolera igual que
+    antes). Pura: no muta ``schema``.
+    """
+    if isinstance(schema, dict):
+        if path in open_paths:
+            if not schema:
+                return {}
+            child = f"{path}{{}}"
+            merged: Any = None
+            for key in sorted(schema):
+                value = _redact_open_keys(schema[key], open_paths, child)
+                merged = value if merged is None else _merge_schemas(merged, value)
+            return {_OPEN_KEY_PLACEHOLDER: merged}
+        return {k: _redact_open_keys(v, open_paths, f"{path}.{k}") for k, v in schema.items()}
+    if isinstance(schema, list):
+        return [_redact_open_keys(item, open_paths, f"{path}[]") for item in schema]
+    return schema
+
+
 def _write_or_check_schema(
     func_name: str,
     endpoint_template: str,
@@ -852,9 +925,18 @@ def _write_or_check_schema(
     (``[]`` / ``{}``) o null se tolera contra cualquier cosa, así que un baseline
     degenerado deja ciega la detección de drift hasta que se renueve.
 
+    **Redacción de claves abiertas (quick 261228-ozz).** El baseline que se escribe y
+    el ``expected`` / ``actual`` de un finding de drift salen de
+    :func:`_redact_open_keys`: ninguna clave de un mapa abierto (símbolos, tipos de
+    contrato, monedas, plazos) llega a disco ni al ledger. La comparación redacta
+    AMBOS lados antes de comparar, así que un baseline viejo sin redactar y uno nuevo
+    redactado se comparan igual contra el schema vivo. Una clave agregada o quitada
+    en un dict que no es mapa abierto sigue siendo drift.
+
     Returns ``(status, detail)`` donde ``status`` es ``"PASS"`` o ``"FINDING"``.
     """
-    actual_schema = schema_of(raw_payload)
+    open_paths = _open_key_paths(func_name)
+    actual_schema = _redact_open_keys(schema_of(raw_payload), open_paths)
     envelope = {
         "endpoint": endpoint_template,
         "client_function": func_name,
@@ -872,9 +954,12 @@ def _write_or_check_schema(
         )
         return ("PASS", f"escrito {file_path.name}")
     committed = json.loads(file_path.read_text(encoding="utf-8"))
-    if committed.get("schema") == actual_schema:
+    # Un baseline anterior a 0.5.3 puede traer claves abiertas sin redactar: se
+    # redacta al leerlo (en memoria; el archivo NO se toca, D-25).
+    expected_schema = _redact_open_keys(committed.get("schema"), open_paths)
+    if expected_schema == actual_schema:
         return ("PASS", f"{file_path.name} sin drift")
-    if _schema_compatible(committed.get("schema"), actual_schema, _open_key_paths(func_name)):
+    if _schema_compatible(expected_schema, actual_schema, open_paths):
         return (
             "PASS",
             f"{file_path.name} sin drift (tolerancia matriz: int/float, null/vacío, claves dinámicas)",
@@ -885,7 +970,7 @@ def _write_or_check_schema(
     # a secas, dos drifts de venues distintos que casualmente compartieran
     # ``actual_schema`` colapsarían pese a tener ``expected`` distintos — pérdida
     # de censo. El digest cubre el PAR baseline-vs-actual por la misma razón.
-    drift_key = (file_path.name, _drift_digest([committed.get("schema"), actual_schema]))
+    drift_key = (file_path.name, _drift_digest([expected_schema, actual_schema]))
     if drift_key in _seen_drift_keys:
         # No-op con el contrato de ESTE helper: ``tuple[str, str]``. Un ``return``
         # desnudo devolvería ``None`` y el caller hace ``status, detail = ...``.
@@ -901,7 +986,7 @@ def _write_or_check_schema(
         surface="sync",
         status="OPEN",
         title=f"Schema drift en {func_name}",
-        expected=json.dumps(committed.get("schema"), ensure_ascii=False),
+        expected=json.dumps(expected_schema, ensure_ascii=False),
         actual=json.dumps(actual_schema, ensure_ascii=False),
         diff="comparar expected vs actual; NO se sobreescribe baseline (D-25)",
         base_url=base_url,
