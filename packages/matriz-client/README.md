@@ -45,6 +45,36 @@ resp = primary.new_order(
 print(resp.clientId, resp.proprietary)
 ```
 
+### Pesos disponibles por plazo — `get_pesos`
+
+`get_pesos(account_id)` devuelve los pesos (ARS) disponibles de una cuenta en plazo 0 y
+plazo 1, como un `Pesos` inmutable con dos `float`: `t0` y `t1`.
+
+```python
+import matriz_client as primary
+from matriz_client import aio
+
+pesos = primary.get_pesos("<cuenta>")
+print(pesos.t0, pesos.t1)
+
+# async, misma semántica:
+pesos = await aio.get_pesos("<cuenta>")
+```
+
+- `t0` / `t1` son el `available` de `"ARS"` en
+  `accountData.detailedAccountReports["0" | "1"].currencyBalance.detailedCurrencyBalance`.
+- **Si el plazo `"1"` no existe** (mercado cerrado) o no trae un saldo ARS, `t1 == t0`.
+  Es un caso normal: no lanza error ni registra un warning.
+- Si falta el plazo `"0"`, o el plazo `"0"` no trae un saldo ARS, lanza `PrimaryAPIError`
+  con un mensaje que nombra la cuenta y qué faltó. Nunca devuelve `0` ni `None`.
+- Hace **una sola** llamada HTTP, al mismo endpoint que `get_account_report`
+  (`GET /rest/risk/accountReport/{account_id}`), y propaga los errores de red,
+  autenticación y HTTP igual que él.
+- No usa `currentCash` ni `availableToOperate`: esos montos suman todas las monedas
+  valuadas en pesos, no solo ARS.
+
+También está disponible como método de `Client` y de `AsyncClient`.
+
 ## Uso — WebSocket
 
 ```python
@@ -90,6 +120,7 @@ REST (auth con `X-Auth-Token`, salvo Risk API que usa Basic):
 | `get_positions(account)` (Risk, Basic Auth) | `GET /rest/risk/position/getPositions/...` |
 | `get_detailed_positions(account)` (Risk) | `GET /rest/risk/detailedPosition/...` |
 | `get_account_report(account)` (Risk) | `GET /rest/risk/accountReport/...` |
+| `get_pesos(account)` (Risk) | `GET /rest/risk/accountReport/...` |
 
 WebSocket:
 
@@ -109,7 +140,7 @@ WebSocket:
 from matriz_client import Side, OrderType, TimeInForce, Order, MarketDataSnapshot
 ```
 
-Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `DetailedPosition`, `AccountReport`, `DetailedAccountReport`, `AvailableToOperate`, `AvailableToOperateCash`, `CurrencyBalance`, `CurrencyBalanceDetail`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
+Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `DetailedPosition`, `AccountReport`, `DetailedAccountReport`, `AvailableToOperate`, `AvailableToOperateCash`, `CurrencyBalance`, `CurrencyBalanceDetail`, `Pesos`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
 
 ## Excepciones
 
@@ -137,6 +168,30 @@ uv run mypy packages/matriz-client/src
 ```
 
 ## Changelog
+
+### v0.5.1
+
+**Nueva función `get_pesos(account_id) -> Pesos`**, en el módulo sync, en `Client`, en
+`matriz_client.aio` y en `AsyncClient`, con la misma semántica en todas las superficies.
+Devuelve los pesos (ARS) disponibles de la cuenta en plazo 0 y plazo 1 con una sola
+llamada a `GET /rest/risk/accountReport/{account_id}`.
+
+**Nuevo modelo público `Pesos`**: dataclass inmutable (`frozen`) con `t0: float` y
+`t1: float`.
+
+- `t0` / `t1` = `detailedCurrencyBalance["ARS"].available` de los plazos `"0"` / `"1"`.
+- Si el plazo `"1"` no existe (mercado cerrado), o no trae `currencyBalance`, `"ARS"` o un
+  `available` numérico, `t1 == t0`, sin error y sin warning.
+- Si falta el plazo `"0"`, o no trae un saldo ARS numérico, lanza `PrimaryAPIError` con un
+  mensaje que nombra la cuenta y qué faltó.
+- No usa `currentCash` ni `availableToOperate`.
+
+`DetailedAccountReport.currencyBalance` ya estaba declarado desde 0.5.0; esta versión no
+cambia ningún modelo existente ni `get_account_report`.
+
+Caso borde conocido: un plazo `"1"` con `currencyBalance: {}` (objeto sin
+`detailedCurrencyBalance`) igual da `t1 == t0`, pero sigue registrando la divergencia de
+decode `missing` que ya registraba `get_account_report` (fatal con `strict_decode`).
 
 ### v0.5.0
 

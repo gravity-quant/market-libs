@@ -43,6 +43,7 @@ from matriz_client.client import (  # noqa: E402
     get_order_by_exec_id,
     get_order_history,
     get_order_status,
+    get_pesos,
     get_positions,
     get_segments,
     get_trades,
@@ -80,6 +81,7 @@ from matriz_client.models import (  # noqa: E402
     NewOrderResponse,
     Order,
     OrderReport,
+    Pesos,
     Position,
     PrimaryWsMessage,
     Segment,
@@ -148,6 +150,7 @@ __all__ = [
     "OrderReport",
     "OrderStatus",
     "OrderType",
+    "Pesos",
     "Position",
     "PrimaryAPIError",
     "PrimaryWsMessage",
@@ -175,6 +178,7 @@ __all__ = [
     "get_order_by_exec_id",
     "get_order_history",
     "get_order_status",
+    "get_pesos",
     "get_positions",
     "get_segments",
     "get_trades",
@@ -191,4 +195,4 @@ __all__ = [
     "ws_subscribe_order_reports",
 ]
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"

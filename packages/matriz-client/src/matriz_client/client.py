@@ -39,6 +39,7 @@ from matriz_client.models import (
     MarketDataSnapshot,
     NewOrderResponse,
     Order,
+    Pesos,
     Position,
     Segment,
     Trade,
@@ -74,6 +75,7 @@ __all__ = [
     "get_order_by_exec_id",
     "get_order_history",
     "get_order_status",
+    "get_pesos",
     "get_positions",
     "get_segments",
     "get_trades",
@@ -693,6 +695,21 @@ class Client:
             account_name,
         )
 
+    def get_pesos(self, account_id: str) -> Pesos:
+        """ARS available balance at settlement terms 0 and 1 (one HTTP call).
+
+        Endpoint: ``GET /rest/risk/accountReport/{account_id}``.
+
+        ``t0``/``t1`` are ``detailedCurrencyBalance["ARS"].available`` of terms
+        ``"0"``/``"1"``. If term ``"1"`` is absent (closed market) or carries no
+        ARS amount, ``t1 == t0`` silently. A missing term ``"0"`` / ARS amount
+        raises ``PrimaryAPIError`` naming the account.
+        """
+        return _core.parse_get_pesos_response(
+            self._request(_core.build_get_pesos_request(self._state, account_id)),
+            account_id,
+        )
+
 
 # ------------------------------------------------------------------
 # Default-singleton shims (D-04 / D-13 / D-20)
@@ -911,6 +928,11 @@ def get_detailed_positions(account_name: str) -> DetailedPosition:
 
 def get_account_report(account_name: str) -> AccountReport:
     return _get_default().get_account_report(account_name)
+
+
+def get_pesos(account_id: str) -> Pesos:
+    """Module-level shim for :meth:`Client.get_pesos` on the default client."""
+    return _get_default().get_pesos(account_id)
 
 
 # Module-level back-compat for ``main_matriz.py`` driver (Pitfall 7).
