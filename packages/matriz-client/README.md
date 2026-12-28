@@ -75,6 +75,38 @@ pesos = await aio.get_pesos("<cuenta>")
 
 También está disponible como método de `Client` y de `AsyncClient`.
 
+#### Desde un `AccountReport` ya pedido — `Pesos.from_account_report`
+
+Si ya tenés el `AccountReport` (por ejemplo, porque llamaste a `get_account_report`),
+`Pesos.from_account_report(report)` calcula los mismos `Pesos` **sin ninguna llamada
+HTTP**:
+
+```python
+import matriz_client as primary
+from matriz_client import Pesos, aio
+
+report = primary.get_account_report("<cuenta>")
+pesos = Pesos.from_account_report(report)
+
+# async: la llamada HTTP es async, la extracción es la misma función pura.
+report = await aio.get_account_report("<cuenta>")
+pesos = Pesos.from_account_report(report)
+```
+
+- Aplica exactamente las mismas reglas que `get_pesos` (que usa esta misma función):
+  `t1 == t0` si falta el plazo `"1"` o su saldo ARS; `PrimaryAPIError` si falta el plazo
+  `"0"` o su saldo ARS, con el mismo mensaje.
+- `account_id` es opcional y sólo se usa para nombrar la cuenta en ese mensaje de error.
+  Si no se pasa, se usa `report.accountName`, que es el mismo identificador que reciben
+  `get_account_report` y `get_pesos`.
+- No hace I/O ni registra logs.
+
+**Por qué existe.** La Risk API responde **429** cuando recibe dos llamadas seguidas a
+`GET /rest/risk/accountReport/{cuenta}` (se observa un límite de ~1 request por segundo).
+Quien necesita el reporte y los pesos y llama `get_account_report` + `get_pesos` hace
+dos requests al mismo endpoint: el segundo se reintenta, tarda 1,3–1,8 s y deja un
+warning `retry attempt`. Con `Pesos.from_account_report` alcanza con una sola llamada.
+
 ## Uso — WebSocket
 
 ```python
@@ -140,6 +172,10 @@ WebSocket:
 from matriz_client import Side, OrderType, TimeInForce, Order, MarketDataSnapshot
 ```
 
+`Order` (y por herencia `OrderReport`) trae `origClOrdId: str | None` desde 0.5.2: en
+un pedido de cancelación es el `clOrdId` de la orden original (texto); en las demás
+órdenes vale `None`.
+
 Modelos públicos: `Segment`, `Instrument`, `InstrumentDetail`, `InstrumentId`, `Order`, `OrderReport`, `NewOrderResponse`, `MarketDataSnapshot`, `MarketDataLevel`, `MarketDataEntryValue`, `Trade`, `Position`, `DetailedPosition`, `AccountReport`, `DetailedAccountReport`, `AvailableToOperate`, `AvailableToOperateCash`, `CurrencyBalance`, `CurrencyBalanceDetail`, `Pesos`, `MarketDataFrame`, `ExecutionReportFrame`, `UnknownFrame`, `PrimaryWsMessage`, `AccountId`.
 
 ## Excepciones
@@ -168,6 +204,41 @@ uv run mypy packages/matriz-client/src
 ```
 
 ## Changelog
+
+### v0.5.2
+
+**Sin cambios incompatibles.** Es un campo opcional nuevo y una función pública nueva:
+ningún campo, modelo o función existente cambia de nombre, tipo, firma ni
+comportamiento.
+
+**Campo opcional nuevo `Order.origClOrdId: str | None`** (default `None`, agregado al
+final de los campos para no alterar el orden posicional). Lo hereda `OrderReport`.
+Cuando se cancela una orden, la API crea un pedido de cancelación con su propio
+`clOrdId`, y al consultarlo (`get_order_status` con el `clOrdId` del pedido, o su
+entrada en `get_all_orders`) la respuesta trae `origClOrdId` con el `clOrdId` de la
+orden original. Con 0.5.1 se registraba como `decode divergence` (`extra`,
+`.origClOrdId`, modelo `Order`); era la única divergencia que quedaba contra
+`https://api.bbsa.matrizoms.com.ar`. Es **texto** y se conserva así (no se convierte a
+número). Cuando no viene (la orden original, `get_order_history`), vale `None`, sin
+error y sin aviso.
+
+Revisión de la documentación del proveedor (`documentation/Primary-API.md` y
+`documentation/primary_api_llm.md`): `origClOrdId` **no aparece** en ninguna parte. No
+está en la muestra de execution report del WebSocket ni en la respuesta de
+`replaceById`, que sólo devuelve `{clientId, proprietary}` (`NewOrderResponse`). Por eso
+no se declaró en ningún otro modelo. Si un execution report del WebSocket lo trae, se
+decodifica igual, porque `ExecutionReportFrame.orderReport` es un `OrderReport`, que
+hereda de `Order`.
+
+**Nueva `Pesos.from_account_report(report, account_id=None) -> Pesos`**: obtiene los
+pesos de un `AccountReport` ya pedido, sin llamada HTTP y con las mismas reglas que
+`get_pesos`. Evita el 429 de la Risk API ante dos `accountReport` seguidos (ver
+"Desde un `AccountReport` ya pedido"). `get_pesos` mantiene su firma y su
+comportamiento: ahora delega en esta función.
+
+Repo (no forma parte del wheel): el driver `main_matriz.py` suma chequeos en vivo de
+`get_pesos`, de `Order.accountId` como `str` y de cero divergencias de decode en las
+lecturas de órdenes, y espacia las llamadas a la Risk API.
 
 ### v0.5.1
 

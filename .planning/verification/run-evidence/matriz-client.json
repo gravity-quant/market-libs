@@ -1,14 +1,14 @@
 {
   "slug": "matriz-client",
   "driver": "main_matriz.py",
-  "captured_at": "2026-08-30T02:49:48.185760+00:00",
+  "captured_at": "2026-12-28T20:30:13.328763+00:00",
   "counts": {
-    "PASS": 39,
+    "PASS": 42,
     "FAIL": 0,
-    "SKIPPED": 4,
-    "FINDING": 7
+    "SKIPPED": 10,
+    "FINDING": 2
   },
-  "probes_executed": 50,
+  "probes_executed": 54,
   "n_triples": 7,
   "triples": [
     [

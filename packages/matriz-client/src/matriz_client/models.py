@@ -43,6 +43,7 @@ from functools import cache
 from typing import Any, ClassVar, Self, Union, cast, get_args, get_origin
 
 from matriz_client import _decode
+from matriz_client.exceptions import PrimaryAPIError
 from matriz_client.types import (
     CFICode,
     Currency,
@@ -904,6 +905,11 @@ class Order(_SafeModel):
     numericOrderId: str | None = None
     originatingUsername: str | None = None
     secondaryTradeID: str | None = None
+    # 0.5.2 (quick 261228-nx0): observed live against bbsa with 0.5.1 on CANCEL
+    # requests (``get_order_status`` / ``get_all_orders``): the clOrdId of the
+    # original order. TEXT on the wire — declared ``str``; do not coerce to a
+    # number. Absent on ordinary orders -> ``None``. Appended at the END.
+    origClOrdId: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1298,10 +1304,83 @@ class Pesos:
     decoded from the wire, and both fields are required non-null floats. A
     missing term ``"0"`` / ARS amount raises ``PrimaryAPIError`` instead of
     defaulting to ``0``/``None``.
+
+    0.5.2 (quick 261228-nx0): :meth:`from_account_report` derives it from an
+    :class:`AccountReport` the caller already has, with no HTTP call.
     """
 
     t0: float
     t1: float
+
+    @classmethod
+    def from_account_report(cls, report: AccountReport, account_id: str | None = None) -> Pesos:
+        """Extract :class:`Pesos` (ARS ``available`` of terms ``"0"``/``"1"``) from ``report``.
+
+        Pure: no HTTP call, no logging. Same rules as ``get_pesos``
+        (``261228-m19-REQUEST.md``), which delegates here:
+
+        1. ``t0``/``t1`` come from ``detailedAccountReports["0"|"1"]
+           .currencyBalance.detailedCurrencyBalance["ARS"].available``.
+        2. Term ``"1"`` absent (closed market) -> ``t1 = t0``, silently.
+        3. Term ``"1"`` without ``currencyBalance`` / ``"ARS"`` / a numeric
+           ``available`` -> ``t1 = t0``, silently.
+        4. Term ``"0"`` absent, or without a numeric ARS ``available`` -> raises
+           :class:`PrimaryAPIError` naming the account and what was missing; it
+           never returns ``0`` or ``None``.
+        6. ``currentCash`` / ``availableToOperate`` are never read: they mix every
+           currency valued in pesos, not only ARS.
+
+        ``account_id`` only names the account in the rule-4 error message. When
+        omitted, ``report.accountName`` is used: the Risk API's ``accountName`` is
+        the same identifier ``get_account_report(account_name)`` and
+        ``get_pesos(account_id)`` take.
+
+        Use it to avoid a second ``GET /rest/risk/accountReport`` when the
+        report is already at hand: the Risk API answers 429 to back-to-back
+        calls (~1 request per second).
+        """
+        account = report.accountName if account_id is None else account_id
+        terms = report.detailedAccountReports
+        term0 = terms.get("0")
+        if term0 is None:
+            raise PrimaryAPIError(
+                status="ERROR",
+                description=(
+                    f"get_pesos: account {account!r}: settlement term '0' missing from "
+                    f"accountData.detailedAccountReports (terms present: {sorted(terms)})"
+                ),
+                message=None,
+            )
+        t0 = _ars_available(term0)
+        if t0 is None:
+            raise PrimaryAPIError(
+                status="ERROR",
+                description=(
+                    f"get_pesos: account {account!r}: settlement term '0' carries no ARS "
+                    "available balance in currencyBalance.detailedCurrencyBalance"
+                ),
+                message=None,
+            )
+        t1 = _ars_available(terms.get("1"))
+        return cls(t0=t0, t1=t0 if t1 is None else t1)
+
+
+def _ars_available(term: DetailedAccountReport | None) -> float | None:
+    """ARS ``available`` of one settlement term, or ``None`` if not usable.
+
+    Only a real number (``int``/``float``, never ``bool``) is accepted; any
+    other value (absent, null, text, container) answers ``None`` and is never
+    coerced (T-m19-01).
+    """
+    if term is None:
+        return None
+    detail = term.currencyBalance.detailedCurrencyBalance.get("ARS")
+    if detail is None:
+        return None
+    amount: object = detail.available
+    if isinstance(amount, bool) or not isinstance(amount, int | float):
+        return None
+    return float(amount)
 
 
 # ----------------------------------------------------------------------

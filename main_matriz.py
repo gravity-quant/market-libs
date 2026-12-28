@@ -13,6 +13,14 @@ D-MATZ-33 (``_VENUE_ALLOWLIST``: remarkets o bbsa; nunca producción). Ejercita
 - ``MATZ-07`` — market-hours guard sobre ``LA.date`` epoch ms (D-MATZ-5).
 - ``DRIFT-01`` mirror — schema snapshots envelope D-21 + D-25 no-overwrite-on-drift.
 - ``DRIFT-02`` — ``verify_cycle_closure`` x 4 paquetes verificados (Phase 2-5).
+- quick 261228-nx0 (matriz-client 0.5.2) — live checks de sólo lectura, sync y
+  async, scoped a ``PRIMARY_ACCOUNT`` (SKIPPED sin ella):
+  ``probe_order_reads_typed`` (todo ``Order.accountId`` tipado es ``str`` y cero
+  ``decode divergence`` en las lecturas de órdenes) y ``probe_get_pesos``
+  (``get_pesos`` == ARS ``available`` de los plazos "0"/"1" del account report,
+  y ``Pesos.from_account_report`` == ``get_pesos``). Toda llamada a la Risk API
+  se espacia ``_RISK_MIN_INTERVAL_S`` (``_risk_pause`` / ``_arisk_pause``): bbsa
+  devolvió 429 a dos ``accountReport`` consecutivos el 2026-12-28.
 
 **Phase 10 LIVE-02 extension (REFAC-04):** ``matriz_client.aio`` async REST
 surface landed in Plan 10-02 + 10-03. This driver now runs paired sync↔async
@@ -62,10 +70,11 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -76,6 +85,7 @@ from verification import (
     append_finding,
     diff_safemodel_bidirectional,
     divergence_capture,
+    endpoint_scope,
     probe_context,
     probes_executed,
     read_run_evidence,
@@ -99,6 +109,7 @@ from matriz_client.models import (
     InstrumentDetail,
     MarketDataSnapshot,
     Order,
+    Pesos,
     Position,
     Segment,
     Trade,
@@ -337,6 +348,17 @@ _SAMPLE_PROPRIETARY: str | None = os.getenv("MATRIZ_SAMPLE_PROPRIETARY")
 _SAMPLE_EXEC_ID: str | None = os.getenv("MATRIZ_SAMPLE_EXEC_ID")
 _PRIMARY_ACCOUNT: str | None = os.getenv("PRIMARY_ACCOUNT")
 
+# quick 261228-nx0: espaciado de la Risk API. El 2026-12-28, en vivo contra bbsa,
+# dos ``GET /rest/risk/accountReport`` consecutivos devolvieron 429 al segundo
+# (~1 request por segundo observado). 1.5 s es ese límite redondeado hacia
+# arriba. Toda llamada Risk del driver (``_envelope_probe`` con HTTP Basic y los
+# probes de pesos) pasa por ``_risk_pause`` / ``_arisk_pause``. Los sleepers son
+# inyectables para que los tests offline no duerman.
+_RISK_MIN_INTERVAL_S: float = 1.5
+_last_risk_call: float | None = None
+_RISK_SLEEP: Callable[[float], None] = time.sleep
+_RISK_ASLEEP: Callable[[float], Awaitable[None]] = asyncio.sleep
+
 # D-MATZ-31 cascade SKIPPED flag.
 _auth_failed: bool = False
 _auth_failure_reason: str = ""
@@ -466,7 +488,8 @@ def _shape_probe_result_pair(
     matriz tiene DOS formas canónicas de retorno de probe, no una: los 18 probes
     del happy-path sweep devuelven ``(ProbeResult, raw_payload | None)`` porque
     ``main()`` acumula sus payloads en ``payloads[...]``, mientras que login,
-    field_type_map, los tres error probes, schema_snapshot y los 22 probes async
+    field_type_map, los tres error probes, schema_snapshot, los live checks
+    0.5.2 y los 24 probes async
     devuelven un ``ProbeResult`` pelado. Un único fallback con forma de 2-tuple
     haría que ``results.append(probe_error_bogus_symbol(client))`` metiera una
     tupla en una ``list[ProbeResult]`` y el ``r.name`` del loop de impresión
@@ -474,6 +497,97 @@ def _shape_probe_result_pair(
     que este plan existe para eliminar. De ahí los dos helpers.
     """
     return (_shape_probe_result(probe_name, surface, exc), None)
+
+
+# ---------------------------------------------------------------------------
+# quick 261228-nx0: Risk API spacing + decode-divergence counter
+# ---------------------------------------------------------------------------
+
+
+def _risk_wait_seconds(last: float | None, now: float, interval: float) -> float:
+    """Segundos a esperar antes de la próxima llamada Risk (puro, testeable)."""
+    if last is None:
+        return 0.0
+    elapsed = now - last
+    if elapsed >= interval:
+        return 0.0
+    return interval - elapsed
+
+
+def _risk_pause() -> None:
+    """Espera (sync) hasta ``_RISK_MIN_INTERVAL_S`` desde la llamada Risk anterior."""
+    global _last_risk_call
+    wait = _risk_wait_seconds(_last_risk_call, time.monotonic(), _RISK_MIN_INTERVAL_S)
+    if wait > 0:
+        _RISK_SLEEP(wait)
+    _last_risk_call = time.monotonic()
+
+
+async def _arisk_pause() -> None:
+    """Gemelo async de :func:`_risk_pause` (duerme con el sleeper asyncio)."""
+    global _last_risk_call
+    wait = _risk_wait_seconds(_last_risk_call, time.monotonic(), _RISK_MIN_INTERVAL_S)
+    if wait > 0:
+        await _RISK_ASLEEP(wait)
+    _last_risk_call = time.monotonic()
+
+
+class _DivergenceCounter(logging.Handler):
+    """Junta ``(model, field_path, kind)`` de los records ``decode divergence``.
+
+    Sólo lee los atributos type-and-path-only del record (T-33-07): nunca un
+    valor del wire.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.records: list[tuple[str, str, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        kind = getattr(record, "divergence", None)
+        if kind is None:
+            return
+        model = getattr(record, "model", "?")
+        path = getattr(record, "field_path", "?")
+        self.records.append((str(model), str(path), str(kind)))
+
+
+@contextlib.contextmanager
+def _count_decode_divergences() -> Iterator[_DivergenceCounter]:
+    """Cuenta las divergencias de decode emitidas dentro del bloque.
+
+    Se suma al logger ``matriz_client`` SIN reemplazar el ``DivergenceHandler``
+    de ``divergence_capture``. Fuera de ese contexto (tests offline) el logger
+    queda en NOTSET y los records ``extra`` (INFO) se descartarían, así que sube
+    el nivel a INFO temporalmente y lo restaura al salir.
+    """
+    logger = logging.getLogger("matriz_client")
+    counter = _DivergenceCounter()
+    previous_level = logger.level
+    raise_level = logger.getEffectiveLevel() > logging.INFO
+    if raise_level:
+        logger.setLevel(logging.INFO)
+    logger.addHandler(counter)
+    try:
+        yield counter
+    finally:
+        logger.removeHandler(counter)
+        if raise_level:
+            logger.setLevel(previous_level)
+
+
+def _divergence_detail(records: list[tuple[str, str, str]]) -> str:
+    """``"{n} decode divergence(s): Model.path kind, ..."`` — sin valores del wire."""
+    unique = sorted(set(records))
+    listed = ", ".join(f"{model}{path} {kind}" for model, path, kind in unique)
+    return f"{len(unique)} decode divergence(s): {listed}"
+
+
+def _redact_account(text: str) -> str:
+    """Saca ``PRIMARY_ACCOUNT`` de un texto que va a un finding committeado."""
+    if _PRIMARY_ACCOUNT:
+        return text.replace(_PRIMARY_ACCOUNT, "<PRIMARY_ACCOUNT>")
+    return text
 
 
 def _first_dict(payload: Any, *, fname: str | None = None) -> dict[str, Any] | None:
@@ -732,6 +846,9 @@ def _envelope_probe(
         return (ProbeResult(name, "SKIPPED", f"auth failed: {_auth_failure_reason}"), None)
     base_url = primary.client._base_url
     auth = auth_basic_fn() if auth_basic_fn is not None else None
+    if auth_basic_fn is not None:
+        # quick 261228-nx0: Risk API (HTTP Basic) -> espaciado anti-429.
+        _risk_pause()
     try:
         raw = _sync_matriz_request(client, "GET", path, params=request_params, auth_basic=auth)
     except PrimaryAPIError as exc:
@@ -1607,6 +1724,248 @@ def probe_get_account_report(client: Client) -> tuple[ProbeResult, dict[str, Any
         # WR-01: no insertamos accountName real en detail string.
         pass_detail=lambda _: "accountName received",
     )
+
+
+# ---------------------------------------------------------------------------
+# quick 261228-nx0 (matriz-client 0.5.2): live checks — typed order reads and
+# get_pesos. Read-only, PRIMARY_ACCOUNT-scoped. Never new/cancel/replace/ws_*.
+# ---------------------------------------------------------------------------
+
+
+def _probe_error_finding(
+    name: str, surface: str, exc: BaseException, *, expected: str, base_url: str
+) -> ProbeResult:
+    """Mapea un error de llamada a finding ``ERROR-MAP`` sin filtrar la cuenta."""
+    fid = _next_fid()
+    kind = type(exc).__name__
+    append_finding(
+        _PKG,
+        fid=fid,
+        class_="ERROR-MAP",
+        surface=surface,
+        status="OPEN",
+        title=f"{name} levantó {kind}",
+        expected=expected,
+        actual=_redact_account(f"{kind}: {exc}"),
+        diff="error upstream, status='ERROR' o excepción no mapeada",
+        base_url=base_url,
+    )
+    return ProbeResult(name, "FINDING", f"{fid} (OPEN)")
+
+
+def _order_reads_verdict(
+    name: str,
+    surface: str,
+    orders: list[Order],
+    divergences: list[tuple[str, str, str]],
+    base_url: str,
+) -> ProbeResult:
+    """Veredicto de las lecturas tipadas de órdenes: sólo conteos, tipos y paths."""
+    bad_types = sorted({type(o.accountId).__name__ for o in orders if type(o.accountId) is not str})
+    if bad_types:
+        n_bad = sum(1 for o in orders if type(o.accountId) is not str)
+        fid = _next_fid()
+        append_finding(
+            _PKG,
+            fid=fid,
+            class_="SHAPE",
+            surface=surface,
+            status="OPEN",
+            title=f"{name}: Order.accountId no es str",
+            expected="Order.accountId es str (wire {'id': ...} desenvuelto, 0.5.0)",
+            actual=f"{n_bad} order(s) con Order.accountId de tipo {', '.join(bad_types)}",
+            diff="accountId sin desenvolver o ausente en la lectura tipada",
+            base_url=base_url,
+        )
+        detail = f"{fid} (OPEN) accountId not str"
+        if divergences:
+            detail = f"{detail}; {_divergence_detail(divergences)}"
+        return ProbeResult(name, "FINDING", detail)
+    if divergences:
+        # El DivergenceHandler de ``divergence_capture`` ya escribió el finding
+        # SHAPE (mismo criterio que ``_shape_probe_result``): no se duplica.
+        return ProbeResult(name, "FINDING", _divergence_detail(divergences))
+    if not orders:
+        return ProbeResult(name, "SKIPPED", "no orders returned")
+    carriers = sum(1 for o in orders if o.origClOrdId is not None)
+    return ProbeResult(
+        name,
+        "PASS",
+        f"{len(orders)} orders, accountId str, {carriers} with origClOrdId, 0 divergences",
+    )
+
+
+def _ars_available_by_hand(report: AccountReport, term: str) -> float | None:
+    """ARS ``available`` de un plazo, leído a mano (independiente de ``Pesos``)."""
+    detailed = report.detailedAccountReports.get(term)
+    if detailed is None:
+        return None
+    ars = detailed.currencyBalance.detailedCurrencyBalance.get("ARS")
+    if ars is None:
+        return None
+    amount: object = ars.available
+    if isinstance(amount, bool) or not isinstance(amount, int | float):
+        return None
+    return float(amount)
+
+
+def _expected_pesos(report: AccountReport) -> Pesos | None:
+    """``Pesos`` esperado según REQUEST.md (t1 cae a t0), o ``None`` sin t0."""
+    t0 = _ars_available_by_hand(report, "0")
+    if t0 is None:
+        return None
+    t1 = _ars_available_by_hand(report, "1")
+    return Pesos(t0=t0, t1=t0 if t1 is None else t1)
+
+
+def _differing_terms(a: Pesos, b: Pesos) -> str:
+    return "/".join(t for t in ("t0", "t1") if getattr(a, t) != getattr(b, t)) or "-"
+
+
+def _pesos_verdict(
+    name: str,
+    surface: str,
+    expected: Pesos | None,
+    derived: Pesos,
+    pesos: Pesos,
+    divergences: list[tuple[str, str, str]],
+    base_url: str,
+) -> ProbeResult:
+    """Veredicto del chequeo de pesos: nombra plazos, nunca montos ni la cuenta."""
+    if divergences:
+        return ProbeResult(name, "FINDING", _divergence_detail(divergences))
+    problems: list[str] = []
+    if expected is None:
+        problems.append("ARS.available del plazo '0' no numérico pero Pesos fue calculado")
+    else:
+        if derived != expected:
+            problems.append(
+                "Pesos.from_account_report != ARS.available del mismo report "
+                f"(plazo {_differing_terms(derived, expected)})"
+            )
+        if pesos != expected:
+            problems.append(
+                "get_pesos != ARS.available del get_account_report previo "
+                f"(plazo {_differing_terms(pesos, expected)})"
+            )
+    if not problems:
+        return ProbeResult(
+            name,
+            "PASS",
+            "get_pesos == ARS.available (t0, t1), from_account_report == get_pesos, 0 divergences",
+        )
+    fid = _next_fid()
+    append_finding(
+        _PKG,
+        fid=fid,
+        class_="SHAPE",
+        surface=surface,
+        status="OPEN",
+        title=f"{name}: Pesos no coincide con ARS.available del account report",
+        expected="get_pesos == Pesos.from_account_report == ARS.available (t0, t1)",
+        actual="; ".join(problems),
+        diff=(
+            "los saldos pueden moverse entre las dos llamadas Risk; "
+            "re-correr para confirmar antes de triagear"
+        ),
+        base_url=base_url,
+    )
+    return ProbeResult(name, "FINDING", f"{fid} (OPEN)")
+
+
+def _sync_order_reads(client: Client, account: str) -> list[tuple[str, Callable[[], list[Order]]]]:
+    """Las lecturas tipadas de órdenes que el probe sync ejecuta, en orden."""
+    reads: list[tuple[str, Callable[[], list[Order]]]] = [
+        ("get_active_orders", lambda: client.get_active_orders(account)),
+        ("get_filled_orders", lambda: client.get_filled_orders(account)),
+        ("get_all_orders", lambda: client.get_all_orders(account)),
+    ]
+    cl_ord_id, proprietary, exec_id = _SAMPLE_CL_ORD_ID, _SAMPLE_PROPRIETARY, _SAMPLE_EXEC_ID
+    if cl_ord_id and proprietary:
+        reads.append(
+            ("get_order_status", lambda: [client.get_order_status(cl_ord_id, proprietary)])
+        )
+        reads.append(
+            ("get_order_history", lambda: client.get_order_history(cl_ord_id, proprietary))
+        )
+    if exec_id:
+        reads.append(("get_order_by_exec_id", lambda: [client.get_order_by_exec_id(exec_id)]))
+    return reads
+
+
+@probe_context(
+    endpoint=_ENDPOINT_TEMPLATES["get_all_orders"],
+    surface="sync",
+    decode_error=MatrizDecodeError,
+    on_decode_error=_shape_probe_result,
+)
+def probe_order_reads_typed(client: Client) -> ProbeResult:
+    """quick 261228-nx0: lecturas TIPADAS de órdenes de ``PRIMARY_ACCOUNT``.
+
+    Llama ``get_active_orders`` / ``get_filled_orders`` / ``get_all_orders`` (y
+    ``get_order_status`` / ``get_order_history`` / ``get_order_by_exec_id``
+    cuando hay sample ids) y verifica que todo ``Order.accountId`` sea ``str`` y
+    que no haya ninguna ``decode divergence``. Sólo lectura.
+    """
+    name = "order_reads_typed"
+    if _PRIMARY_ACCOUNT is None and not _auth_failed:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    if _auth_failed:
+        return ProbeResult(name, "SKIPPED", f"auth failed: {_auth_failure_reason}")
+    account = _PRIMARY_ACCOUNT or ""
+    base_url = client._state.base_url
+    orders: list[Order] = []
+    try:
+        with _count_decode_divergences() as counter:
+            for key, read in _sync_order_reads(client, account):
+                with endpoint_scope(_ENDPOINT_TEMPLATES[key]):
+                    orders.extend(read())
+    except _RESIDUAL_PROBE_EXCEPTIONS as exc:
+        return _probe_error_finding(
+            name,
+            "sync",
+            exc,
+            expected="200 OK + list[Order] tipado en cada lectura",
+            base_url=base_url,
+        )
+    return _order_reads_verdict(name, "sync", orders, counter.records, base_url)
+
+
+@probe_context(
+    endpoint=_ENDPOINT_TEMPLATES["get_account_report"],
+    surface="sync",
+    decode_error=MatrizDecodeError,
+    on_decode_error=_shape_probe_result,
+)
+def probe_get_pesos(client: Client) -> ProbeResult:
+    """quick 261228-nx0: ``get_pesos`` == ARS.available del account report.
+
+    Pausa, ``get_account_report`` tipado, ``Pesos.from_account_report`` (sin
+    HTTP) y el esperado leído a mano; pausa, ``get_pesos``. Risk usa HTTP Basic:
+    NO se saltea por ``_auth_failed`` (mismo criterio que WR-04).
+    """
+    name = "get_pesos"
+    if _PRIMARY_ACCOUNT is None:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    account = _PRIMARY_ACCOUNT
+    base_url = client._state.base_url
+    try:
+        with _count_decode_divergences() as counter:
+            _risk_pause()
+            report = client.get_account_report(account)
+            expected = _expected_pesos(report)
+            derived = Pesos.from_account_report(report, account)
+            _risk_pause()
+            pesos = client.get_pesos(account)
+    except _RESIDUAL_PROBE_EXCEPTIONS as exc:
+        return _probe_error_finding(
+            name,
+            "sync",
+            exc,
+            expected="200 OK + plazo '0' con ARS.available numérico",
+            base_url=base_url,
+        )
+    return _pesos_verdict(name, "sync", expected, derived, pesos, counter.records, base_url)
 
 
 # ---------------------------------------------------------------------------
@@ -2550,6 +2909,101 @@ async def probe_get_account_report_async(aclient: AsyncClient) -> ProbeResult:
     )
 
 
+async def _one_order(call: Awaitable[Order]) -> list[Order]:
+    return [await call]
+
+
+def _async_order_reads(
+    aclient: AsyncClient, account: str
+) -> list[tuple[str, Callable[[], Awaitable[list[Order]]]]]:
+    """Gemelo async de :func:`_sync_order_reads`."""
+    reads: list[tuple[str, Callable[[], Awaitable[list[Order]]]]] = [
+        ("get_active_orders", lambda: aclient.get_active_orders(account)),
+        ("get_filled_orders", lambda: aclient.get_filled_orders(account)),
+        ("get_all_orders", lambda: aclient.get_all_orders(account)),
+    ]
+    cl_ord_id, proprietary, exec_id = _SAMPLE_CL_ORD_ID, _SAMPLE_PROPRIETARY, _SAMPLE_EXEC_ID
+    if cl_ord_id and proprietary:
+        reads.append(
+            (
+                "get_order_status",
+                lambda: _one_order(aclient.get_order_status(cl_ord_id, proprietary)),
+            )
+        )
+        reads.append(
+            ("get_order_history", lambda: aclient.get_order_history(cl_ord_id, proprietary))
+        )
+    if exec_id:
+        reads.append(
+            ("get_order_by_exec_id", lambda: _one_order(aclient.get_order_by_exec_id(exec_id)))
+        )
+    return reads
+
+
+@probe_context(
+    endpoint=_ENDPOINT_TEMPLATES["get_all_orders"],
+    surface="async",
+    decode_error=MatrizDecodeError,
+    on_decode_error=_shape_probe_result,
+)
+async def probe_order_reads_typed_async(aclient: AsyncClient) -> ProbeResult:
+    """quick 261228-nx0: gemelo async de :func:`probe_order_reads_typed`."""
+    name = "order_reads_typed_async"
+    if _PRIMARY_ACCOUNT is None and not _auth_failed:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    if _auth_failed:
+        return ProbeResult(name, "SKIPPED", f"auth failed: {_auth_failure_reason}")
+    account = _PRIMARY_ACCOUNT or ""
+    base_url = aclient._state.base_url
+    orders: list[Order] = []
+    try:
+        with _count_decode_divergences() as counter:
+            for key, read in _async_order_reads(aclient, account):
+                with endpoint_scope(_ENDPOINT_TEMPLATES[key]):
+                    orders.extend(await read())
+    except _RESIDUAL_PROBE_EXCEPTIONS as exc:
+        return _probe_error_finding(
+            name,
+            "async",
+            exc,
+            expected="200 OK + list[Order] tipado en cada lectura",
+            base_url=base_url,
+        )
+    return _order_reads_verdict(name, "async", orders, counter.records, base_url)
+
+
+@probe_context(
+    endpoint=_ENDPOINT_TEMPLATES["get_account_report"],
+    surface="async",
+    decode_error=MatrizDecodeError,
+    on_decode_error=_shape_probe_result,
+)
+async def probe_get_pesos_async(aclient: AsyncClient) -> ProbeResult:
+    """quick 261228-nx0: gemelo async de :func:`probe_get_pesos`."""
+    name = "get_pesos_async"
+    if _PRIMARY_ACCOUNT is None:
+        return ProbeResult(name, "SKIPPED", "no PRIMARY_ACCOUNT env var")
+    account = _PRIMARY_ACCOUNT
+    base_url = aclient._state.base_url
+    try:
+        with _count_decode_divergences() as counter:
+            await _arisk_pause()
+            report = await aclient.get_account_report(account)
+            expected = _expected_pesos(report)
+            derived = Pesos.from_account_report(report, account)
+            await _arisk_pause()
+            pesos = await aclient.get_pesos(account)
+    except _RESIDUAL_PROBE_EXCEPTIONS as exc:
+        return _probe_error_finding(
+            name,
+            "async",
+            exc,
+            expected="200 OK + plazo '0' con ARS.available numérico",
+            base_url=base_url,
+        )
+    return _pesos_verdict(name, "async", expected, derived, pesos, counter.records, base_url)
+
+
 @probe_context(
     endpoint=_ENDPOINT_TEMPLATES["get_market_data"],
     surface="async",
@@ -2812,10 +3266,12 @@ async def _async_main() -> list[ProbeResult]:
     """Run all paridad-scope async probes inside a single asyncio.run.
 
     Order matches the sync sweep (probes 1-19) plus the 3 error probes.
-    Returns 22 ProbeResults: 1 login + 16 REST-only read-sweep probes +
-    3 Risk-API-skipped probes + 3 error probes — 19 are real async invocations
-    against the live surface; the 3 Risk probes are documented SKIPPED stubs
-    (out-of-scope per D-09).
+    Returns 24 ProbeResults: 1 login + 16 REST-only read-sweep probes +
+    3 Risk-API-skipped probes + 2 live checks of 0.5.2 (quick 261228-nx0:
+    ``order_reads_typed_async`` and ``get_pesos_async``, the latter through the
+    Risk API with ``_arisk_pause`` spacing) + 3 error probes — 21 are real async
+    invocations against the live surface; the 3 Risk sweep probes are documented
+    SKIPPED stubs (out-of-scope per D-09).
     """
     # CRITICAL (anti-Pitfall 1): construct EXACTLY ONE AsyncClient. matriz's
     # TokenStore is a 3-way concurrency primitive — a second AsyncClient would
@@ -2845,6 +3301,9 @@ async def _async_main() -> list[ProbeResult]:
         async_results.append(await probe_get_positions_async(aclient))
         async_results.append(await probe_get_detailed_positions_async(aclient))
         async_results.append(await probe_get_account_report_async(aclient))
+        # quick 261228-nx0: live checks 0.5.2 (lecturas tipadas + get_pesos).
+        async_results.append(await probe_order_reads_typed_async(aclient))
+        async_results.append(await probe_get_pesos_async(aclient))
         async_results.append(await probe_error_bogus_symbol_async(aclient))
         async_results.append(await probe_error_invalid_account_async(aclient))
         async_results.append(await probe_error_malformed_cfi_async(aclient))
@@ -2993,6 +3452,10 @@ def main() -> None:
             results.append(result)
             if raw is not None:
                 payloads[key] = raw
+
+        # quick 261228-nx0: live checks 0.5.2. ProbeResult pelado, sin payload.
+        results.append(probe_order_reads_typed(client))
+        results.append(probe_get_pesos(client))
 
         # Probe 20: field_type_map (MATZ-03).
         results.append(probe_field_type_map(payloads))

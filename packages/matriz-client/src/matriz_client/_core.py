@@ -52,7 +52,6 @@ from matriz_client._state import _TOKEN_TTL, _ClientState
 from matriz_client.exceptions import AuthenticationError, PrimaryAPIError
 from matriz_client.models import (
     AccountReport,
-    DetailedAccountReport,
     DetailedPosition,
     Instrument,
     InstrumentDetail,
@@ -1093,68 +1092,13 @@ def build_get_pesos_request(state: _ClientState, account_id: str) -> RequestSpec
     )
 
 
-def _ars_available(term: DetailedAccountReport | None) -> float | None:
-    """ARS ``available`` of one settlement term, or ``None`` if not usable.
-
-    Only a real number (``int``/``float``, never ``bool``) is accepted; any
-    other value (absent, null, text, container) answers ``None`` and is never
-    coerced (T-m19-01).
-    """
-    if term is None:
-        return None
-    detail = term.currencyBalance.detailedCurrencyBalance.get("ARS")
-    if detail is None:
-        return None
-    amount: object = detail.available
-    if isinstance(amount, bool) or not isinstance(amount, int | float):
-        return None
-    return float(amount)
-
-
 def pesos_from_account_report(report: AccountReport, account_id: str) -> Pesos:
-    """Extract :class:`Pesos` (ARS ``available`` of terms ``"0"``/``"1"``).
+    """Extract :class:`Pesos` from ``report`` (rules 1-4 of ``261228-m19-REQUEST.md``).
 
-    Rules (``261228-m19-REQUEST.md``):
-
-    1. ``t0``/``t1`` come from ``detailedAccountReports["0"|"1"]
-       .currencyBalance.detailedCurrencyBalance["ARS"].available``.
-    2. Term ``"1"`` absent (closed market) -> ``t1 = t0``, silently.
-    3. Term ``"1"`` without ``currencyBalance`` / ``"ARS"`` / a numeric
-       ``available`` -> ``t1 = t0``, silently.
-    4. Term ``"0"`` absent, or without a numeric ARS ``available`` -> raises
-       :class:`PrimaryAPIError` naming the account and what was missing; it
-       never returns ``0`` or ``None``.
-    6. ``currentCash`` / ``availableToOperate`` are never read: they mix every
-       currency valued in pesos, not only ARS.
-
-    ``PrimaryAPIError`` is the exception the library already raises for a
-    response it cannot interpret (``unwrap``, ``parse_envelope_response``);
-    ``MatrizDecodeError`` is reserved for strict-decode type divergences.
-    Pure: no I/O, no logging.
+    0.5.2 (quick 261228-nx0): one-line delegate to the public, pure
+    :meth:`Pesos.from_account_report`, the single implementation of the rules.
     """
-    terms = report.detailedAccountReports
-    term0 = terms.get("0")
-    if term0 is None:
-        raise PrimaryAPIError(
-            status="ERROR",
-            description=(
-                f"get_pesos: account {account_id!r}: settlement term '0' missing from "
-                f"accountData.detailedAccountReports (terms present: {sorted(terms)})"
-            ),
-            message=None,
-        )
-    t0 = _ars_available(term0)
-    if t0 is None:
-        raise PrimaryAPIError(
-            status="ERROR",
-            description=(
-                f"get_pesos: account {account_id!r}: settlement term '0' carries no ARS "
-                "available balance in currencyBalance.detailedCurrencyBalance"
-            ),
-            message=None,
-        )
-    t1 = _ars_available(terms.get("1"))
-    return Pesos(t0=t0, t1=t0 if t1 is None else t1)
+    return Pesos.from_account_report(report, account_id)
 
 
 @_decode._response_parser
