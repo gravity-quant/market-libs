@@ -47,7 +47,7 @@
 | `iol_client` | IOL trading platform (quotes, instruments, OAuth) | `packages/iol-client/src/iol_client/client.py` |
 | `matriz_client` | MATBA ROFEX Primary API (orders, market data, WS streaming) | `packages/matriz-client/src/matriz_client/client.py` |
 | `wallets_client` | Internal wallets service (Bearer token, stub) | `packages/wallets-client/src/wallets_client/client.py` |
-| `<pkg>.aio` | Async counterpart for ambito, higyrus, iol, wallets clients | `*/src/*/aio.py` |
+| `<pkg>.aio` | Async counterpart for ambito, higyrus, iol, wallets, matriz clients | `*/src/*/aio.py` |
 | `matriz_client.ws_client` | WebSocket streaming (market data + execution reports) | `packages/matriz-client/src/matriz_client/ws_client.py` |
 | `<pkg>.models` | Frozen safe-access dataclasses for API responses | `higyrus_client/models.py`, `matriz_client/models.py` |
 | `<pkg>.exceptions` | Package-scoped exception hierarchy | `*/src/*/exceptions.py` |
@@ -82,7 +82,7 @@
 
 **Async Client Layer (`aio.py`):**
 - Purpose: Async mirror of `client.py` with independent module-level state and asyncio locks
-- Location: `packages/<name>/src/<pkg>/aio.py` (present in ambito, higyrus, iol, wallets; absent in matriz)
+- Location: `packages/<name>/src/<pkg>/aio.py` (present in ambito, higyrus, iol, wallets and matriz — `matriz_client.aio` module functions and `AsyncClient`)
 - Contains: Same globals as sync but typed as `httpx.AsyncClient | None`; `asyncio.Lock()` for token and client; `aclose()` coroutine
 - Depends on: same deps as `client.py`; imports shared types from `client.py` (e.g., `InstrumentType`)
 - Used by: `__init__.py`
@@ -194,7 +194,7 @@
 - **Global state:** Every `client.py` and `aio.py` holds module-level singletons (`_token`, `_client`, etc.). State is process-wide per package. Test fixtures must `configure()` and monkeypatch to isolate state.
 - **Circular imports:** None detected. `aio.py` may import shared types from `client.py` (e.g., `iol_client.aio` imports `InstrumentType` from `iol_client.client`) but `client.py` never imports from `aio.py`.
 - **No shared library:** There is no shared internal package in this monorepo by design. Auth logic, exception hierarchies, and HTTP boilerplate are intentionally duplicated across packages to keep each publishable package self-contained.
-- **No async support in matriz:** `matriz_client` has no `aio.py`. Async use requires the WebSocket layer (`ws_client.py`) or calling REST functions from a thread executor.
+- **Async in matriz:** `matriz_client.aio` (module functions) and `AsyncClient` mirror the sync REST surface, including the Risk API. WebSocket streaming stays in `ws_client.py` (background daemon thread).
 
 ## Anti-Patterns
 

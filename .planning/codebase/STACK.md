@@ -73,7 +73,7 @@
 - `packages/higyrus-client/` — `higyrus-client` v0.1.1 (Higyrus financial ops, HTTP sync+async)
 - `packages/ambito-financiero-client/` — `ambito-financiero-client` v0.1.1 (Ámbito Financiero, HTTP sync+async, no auth)
 - `packages/wallets-client/` — `wallets-client` v0.1.0 (Wallets, HTTP sync+async, static Bearer token)
-- `packages/matriz-client/` — `matriz-client` v0.1.1 (MATBA ROFEX Primary API, HTTP REST + WebSocket)
+- `packages/matriz-client/` — `matriz-client` v0.5.3 (MATBA ROFEX Primary API, HTTP REST sync+async + WebSocket)
 
 All packages: `requires-python = ">=3.12"`, MIT license, `hatchling` build backend, `src/` layout.
 
