@@ -18,7 +18,7 @@ invisible to ``diff_safemodel_bidirectional``, i.e. to probe 20 of
 docstrings promised a feedback loop that was not wired.
 
 This module is the lock on the loop being wired. It asserts, against the
-COMMITTED VENDOR SAMPLE rather than a paraphrase, that the deferred subtrees the
+COMMITTED VENDOR SAMPLE rather than a paraphrase, that the subtrees the
 rosters drop are now reported as ``wire-only`` — the direction that says "the
 vendor sends this and the model does not declare it".
 
@@ -42,7 +42,10 @@ from matriz_client.models import AccountReport, DetailedPosition, InstrumentDeta
 from verification.safemodel_diff import diff_safemodel_bidirectional
 
 # ``report[contractType][symbol]`` per documentation/Primary-API.md:1707-1790.
-# ``detailedPositions`` (``:1710-1744``) is the subtree D-07 deferred to Phase 39.
+# ``detailedPositions`` (``:1710-1744``) was the subtree D-07 deferred; matriz-client
+# 0.5.3 (quick 261228-ozz) models it as ``DetailedPositionItem`` from the live bbsa
+# shape, together with ``instrumentMarketValue``. What the roster still drops is the
+# vendor-only ``detailedDailyDiff`` inside each element (never observed live).
 _DETAILED_POSITION: dict[str, Any] = {
     "account": "REM7374",
     "totalDailyDiffPlain": -184777,
@@ -54,7 +57,14 @@ _DETAILED_POSITION: dict[str, Any] = {
                 "instrumentInitialSize": -2,
                 "instrumentFilledSize": 0,
                 "instrumentCurrentSize": -2,
-                "detailedPositions": [],
+                "instrumentMarketValue": 60240,
+                "detailedPositions": [
+                    {
+                        "symbolReference": "SOJ.ROS/MAY23 380 C",
+                        "totalCurrentSize": -2,
+                        "detailedDailyDiff": {"totalDailyDiff": -100},
+                    }
+                ],
             }
         }
     },
@@ -106,8 +116,15 @@ def test_the_differ_descends_two_levels_of_open_keys_into_report() -> None:
 
     Before WR-06 this returned nothing at all below ``.report``: the leaf model
     was two mapping levels down and the differ had no branch for either.
+
+    Since 0.5.3 ``detailedPositions`` and ``instrumentMarketValue`` are declared,
+    so they are NOT wire-only; the differ descends through the list into
+    ``DetailedPositionItem`` and reports the vendor-only ``detailedDailyDiff``.
     """
-    assert (".report{}{}", "detailedPositions") in _wire_only(_DETAILED_POSITION, DetailedPosition)
+    found = _wire_only(_DETAILED_POSITION, DetailedPosition)
+    assert (".report{}{}", "detailedPositions") not in found
+    assert (".report{}{}", "instrumentMarketValue") not in found
+    assert (".report{}{}.detailedPositions[0]", "detailedDailyDiff") in found
 
 
 def test_the_differ_descends_one_level_into_detailed_account_reports() -> None:

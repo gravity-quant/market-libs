@@ -423,11 +423,12 @@ def test_parse_get_detailed_positions_response_unwraps_envelope() -> None:
     assert result.account == "REM7374"
     assert result.totalMarketValue == 60240.0
     assert result.totalDailyDiffPlain == -184777.0
-    # ``lastCalculation`` está anotado ``str | None`` pero el wire trae un epoch
-    # int (:1791). matriz corre con ``scalar_passthrough=True`` (_decode.py:140),
-    # así que el valor llega verbatim y la divergencia queda REPORTADA, no
-    # tragada. Poblado — que es lo que este test defiende — no ausente.
-    assert result.lastCalculation == 1669996294136  # type: ignore[comparison-overlap]
+    # ``lastCalculation`` estaba anotado ``str | None`` hasta 0.5.2, pero el wire
+    # trae un epoch int en milisegundos (:1791, y confirmado en vivo). Desde 0.5.3
+    # (quick 261228-ozz) se declara ``int | None``: llega verbatim, sin convertir
+    # y sin divergencia. Poblado — que es lo que este test defiende — no ausente.
+    assert result.lastCalculation == 1669996294136
+    assert isinstance(result.lastCalculation, int)
     assert bool(result) is True
 
 
