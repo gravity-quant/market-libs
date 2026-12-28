@@ -195,4 +195,4 @@ __all__ = [
     "ws_subscribe_order_reports",
 ]
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"

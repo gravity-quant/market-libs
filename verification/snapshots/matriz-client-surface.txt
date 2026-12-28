@@ -39,6 +39,7 @@ Order : class : (orderId: 'str | None' = None, clOrdId: 'str | None' = None, pro
 OrderReport : class : (orderId: 'str | None' = None, clOrdId: 'str | None' = None, proprietary: 'str | None' = None, execId: 'str | None' = None, accountId: 'str | None' = None, instrumentId: 'InstrumentId' = <factory>, price: 'float | None' = None, orderQty: 'float | None' = None, ordType: 'OrderType | None' = None, side: 'Side | None' = None, timeInForce: 'TimeInForce | None' = None, transactTime: 'str | None' = None, avgPx: 'float | None' = None, lastPx: 'float | None' = None, lastQty: 'float | None' = None, cumQty: 'float | None' = None, leavesQty: 'float | None' = None, status: 'OrderStatus | None' = None, text: 'str | None' = None, displayQty: 'int | None' = None, iceberg: 'str | None' = None, numericOrderId: 'str | None' = None, originatingUsername: 'str | None' = None, secondaryTradeID: 'str | None' = None, wsClOrdId: 'str | None' = None) -> None
 OrderStatus : _LiteralGenericAlias :
 OrderType : _LiteralGenericAlias :
+Pesos : class : (t0: 'float', t1: 'float') -> None
 Position : class : (symbol: 'str | None' = None, buySize: 'float | None' = None, buyPrice: 'float | None' = None, sellSize: 'float | None' = None, sellPrice: 'float | None' = None, totalDailyDiff: 'float | None' = None, totalDiff: 'float | None' = None, tradingSymbol: 'str | None' = None) -> None
 PrimaryAPIError : class : (status: 'str', description: 'str | None' = None, message: 'str | None' = None)
 PrimaryWsMessage : UnionType :
@@ -65,6 +66,7 @@ get_market_data : function : (symbol: 'str', entries: 'Sequence[MarketDataEntry]
 get_order_by_exec_id : function : (exec_id: 'str') -> 'Order'
 get_order_history : function : (cl_ord_id: 'str', proprietary: 'str') -> 'list[Order]'
 get_order_status : function : (cl_ord_id: 'str', proprietary: 'str') -> 'Order'
+get_pesos : function : (account_id: 'str') -> 'Pesos'
 get_positions : function : (account_name: 'str') -> 'list[Position]'
 get_segments : function : () -> 'list[Segment]'
 get_trades : function : (symbol: 'str', *, date: 'str | None' = None, date_from: 'str | None' = None, date_to: 'str | None' = None, market_id: 'MarketId' = 'ROFX', environment: 'str | None' = None) -> 'list[Trade]'
