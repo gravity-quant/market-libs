@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-08-30 after v1.7 milestone complete)
 Phase: Milestone v1.8 complete
 Plan: —
 Status: Awaiting next milestone
-Last activity: 2026-12-28 — Completed quick task 261228-m19: matriz-client 0.5.1 — get_pesos(account_id) -> Pesos (ARS available at terms 0/1, sync + aio)
+Last activity: 2026-12-28 — Completed quick task 261228-nx0: matriz-client 0.5.2 — Order.origClOrdId, Pesos.from_account_report, live checks in main_matriz.py
 
 ## Performance Metrics
 
@@ -614,6 +614,7 @@ release). Previously archived to `.planning/milestones/v1.7-quick/` at the v1.7 
 | 261117-ny5 | matriz sync 401 re-auth: invalidate TokenStore and reset token_expires_at (mirror aio) — sync `Client._request` was retrying with the same rejected token because the TokenStore still considered it fresh; regression test added | 2026-11-17 | dffb032 | [261117-ny5-matriz-sync-401-re-auth-invalidate-token](./quick/261117-ny5-matriz-sync-401-re-auth-invalidate-token/) |
 | 261228-lg1 | matriz-client 0.5.0: decode divergences vs live bbsa API — `Order.accountId` stays `str \| None` and unwraps `{"id": ...}` in decode (REST sync/aio + WS); new optional fields on Order/AccountReport; `availableToOperate`/`currencyBalance` models with dynamic currency maps; README changelog, no incompatible change | 2026-12-28 | 7663e49 | [261228-lg1-matriz-client-corregir-divergencias-de-d](./quick/261228-lg1-matriz-client-corregir-divergencias-de-d/) |
 | 261228-m19 | matriz-client 0.5.1: `get_pesos(account_id) -> Pesos` (ARS `available` at terms "0"/"1" from accountReport; t1 falls back to t0 when term "1" is absent/has no ARS; `PrimaryAPIError` when term "0" is unusable), sync + aio, README + changelog | 2026-12-28 | 1145537 | [261228-m19-matriz-client-0-5-1-get-pesos-account-id](./quick/261228-m19-matriz-client-0-5-1-get-pesos-account-id/) |
+| 261228-nx0 | matriz-client 0.5.2: `Order.origClOrdId: str \| None` (cancel-request orders; last field); `Pesos.from_account_report(report, account_id=None)` (HTTP-free, avoids the Risk API 429 on back-to-back accountReport calls); `main_matriz.py` read-only live checks (typed order reads, get_pesos) with 1.5 s Risk API spacing; no incompatible change | 2026-12-28 | 9dced59 | [261228-nx0-matriz-client-0-5-2-order-origclordid-pe](./quick/261228-nx0-matriz-client-0-5-2-order-origclordid-pe/) |
 
 ## Deferred Items
 
